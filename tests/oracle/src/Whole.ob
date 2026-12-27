@@ -1,0 +1,193 @@
+MODULE Whole;
+(* Whole numbers of any sign, the plainest way that works: decimal limbs of nine digits in
+   one fixed array, and division that finds each limb by trying. It shares nothing with
+   BigNum, so that the two can be compared. *)
+
+CONST Base* = 1000000000; Max = 1200;
+
+TYPE Number* = RECORD negative*: BOOLEAN; count*: INTEGER; limb*: ARRAY Max OF INTEGER END;
+
+PROCEDURE Trim(VAR x: Number);
+BEGIN
+  WHILE (x.count > 0) & (x.limb[x.count - 1] = 0) DO DEC(x.count) END;
+  IF x.count = 0 THEN x.negative := FALSE END
+END Trim;
+
+PROCEDURE Set*(VAR x: Number; value: INTEGER);
+BEGIN
+  x.negative := value < 0; value := ABS(value); x.count := 0;
+  WHILE value > 0 DO x.limb[x.count] := value MOD Base; value := value DIV Base; INC(x.count) END
+END Set;
+
+PROCEDURE CompareSizes*(a, b: Number): INTEGER;
+VAR i, order: INTEGER;
+BEGIN
+  order := a.count - b.count; i := a.count;
+  WHILE (order = 0) & (i > 0) DO DEC(i); order := a.limb[i] - b.limb[i] END;
+  IF order < 0 THEN order := -1 ELSIF order > 0 THEN order := 1 END
+RETURN order
+END CompareSizes;
+
+PROCEDURE Compare*(a, b: Number): INTEGER;
+VAR order: INTEGER;
+BEGIN
+  IF a.negative # b.negative THEN IF a.negative THEN order := -1 ELSE order := 1 END
+  ELSIF a.negative THEN order := CompareSizes(b, a)
+  ELSE order := CompareSizes(a, b)
+  END
+RETURN order
+END Compare;
+
+(* a + b, or a - b. The result may be an operand, here and below. *)
+PROCEDURE Combine(a, b: Number; minus: BOOLEAN; VAR result: Number);
+VAR x: Number; i, carry, p, q, sign, n: INTEGER; opposite: BOOLEAN;
+BEGIN
+  opposite := (a.negative # b.negative) # minus;
+  n := a.count; IF b.count > n THEN n := b.count END;
+  sign := 1; IF opposite THEN sign := -1 END;
+  x.negative := a.negative;
+  IF opposite & (CompareSizes(a, b) < 0) THEN x.negative := ~a.negative END;
+  carry := 0;
+  FOR i := 0 TO n - 1 DO
+    p := 0; q := 0;
+    IF i < a.count THEN p := a.limb[i] END;
+    IF i < b.count THEN q := b.limb[i] END;
+    IF x.negative # a.negative THEN carry := carry - p + q ELSE carry := carry + p + sign * q END;
+    x.limb[i] := carry MOD Base; carry := carry DIV Base
+  END;
+  x.count := n;
+  IF carry > 0 THEN x.limb[n] := carry; INC(x.count) END;
+  ASSERT(carry >= 0); Trim(x); result := x
+END Combine;
+
+PROCEDURE Add*(a, b: Number; VAR result: Number);
+BEGIN Combine(a, b, FALSE, result)
+END Add;
+
+PROCEDURE Subtract*(a, b: Number; VAR result: Number);
+BEGIN Combine(a, b, TRUE, result)
+END Subtract;
+
+PROCEDURE Multiply*(a, b: Number; VAR result: Number);
+VAR x: Number; i, j, carry: INTEGER;
+BEGIN
+  FOR i := 0 TO a.count - 1 DO
+    carry := 0;
+    FOR j := 0 TO b.count - 1 DO
+      carry := carry + x.limb[i + j] + a.limb[i] * b.limb[j];
+      x.limb[i + j] := carry MOD Base; carry := carry DIV Base
+    END;
+    x.limb[i + b.count] := carry
+  END;
+  x.count := a.count + b.count; x.negative := a.negative # b.negative; Trim(x); result := x
+END Multiply;
+
+PROCEDURE Times*(a: Number; factor: INTEGER; VAR result: Number);
+VAR f: Number;
+BEGIN Set(f, factor); Multiply(a, f, result)
+END Times;
+
+(* Move x one limb up and put a limb below it. *)
+PROCEDURE Push*(VAR x: Number; limb: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  FOR i := x.count TO 1 BY -1 DO x.limb[i] := x.limb[i - 1] END;
+  x.limb[0] := limb; INC(x.count); Trim(x)
+END Push;
+
+(* a = q * b + r with 0 <= r < |b|. *)
+PROCEDURE Divide*(a, b: Number; VAR q, r: Number);
+VAR rest, size, times, quotient, one: Number; i, low, high, middle: INTEGER;
+BEGIN
+  ASSERT(b.count > 0); size := b; size.negative := FALSE;
+  FOR i := a.count - 1 TO 0 BY -1 DO
+    Push(rest, a.limb[i]);
+    low := 0; high := Base;               (* low * |b| <= rest < high * |b| *)
+    WHILE high - low > 1 DO
+      middle := (low + high) DIV 2; Times(size, middle, times);
+      IF CompareSizes(times, rest) <= 0 THEN low := middle ELSE high := middle END
+    END;
+    Times(size, low, times); Subtract(rest, times, rest); Push(quotient, low)
+  END;
+  IF a.negative & (rest.count > 0) THEN
+    Set(one, 1); Add(quotient, one, quotient); Subtract(size, rest, rest)
+  END;
+  quotient.negative := (a.negative # b.negative) & (quotient.count > 0);
+  Multiply(quotient, b, times); Add(times, rest, times); ASSERT(Compare(times, a) = 0);
+  q := quotient; r := rest
+END Divide;
+
+PROCEDURE DivideSmall*(VAR x: Number; divisor: INTEGER; VAR rest: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  rest := 0;
+  FOR i := x.count - 1 TO 0 BY -1 DO
+    rest := rest * Base + x.limb[i]; x.limb[i] := rest DIV divisor; rest := rest MOD divisor
+  END;
+  Trim(x)
+END DivideSmall;
+
+PROCEDURE Power*(base, exponent: INTEGER; VAR result: Number);
+VAR x: Number; i: INTEGER;
+BEGIN Set(x, 1); FOR i := 1 TO exponent DO Times(x, base, x) END; result := x
+END Power;
+
+PROCEDURE BitLength*(a: Number): INTEGER;
+VAR x: Number; bits, rest: INTEGER;
+BEGIN
+  x := a; bits := 0;
+  WHILE x.count > 1 DO DivideSmall(x, 65536, rest); INC(bits, 16) END;
+  IF x.count = 1 THEN rest := x.limb[0]; WHILE rest > 0 DO rest := rest DIV 2; INC(bits) END END
+RETURN bits
+END BitLength;
+
+(* The largest root with root * root <= a: each limb found by trying. *)
+PROCEDURE Root*(a: Number; VAR root: Number);
+VAR x, square: Number; i, low, high, middle: INTEGER;
+BEGIN
+  x.count := (a.count + 1) DIV 2;
+  FOR i := x.count - 1 TO 0 BY -1 DO
+    low := 0; high := Base;
+    WHILE high - low > 1 DO
+      middle := (low + high) DIV 2; x.limb[i] := middle; Multiply(x, x, square);
+      IF Compare(square, a) <= 0 THEN low := middle ELSE high := middle END
+    END;
+    x.limb[i] := low
+  END;
+  Trim(x); root := x
+END Root;
+
+PROCEDURE GCD*(a, b: Number; VAR result: Number);
+VAR x, y, q, r: Number;
+BEGIN
+  x := a; y := b; x.negative := FALSE; y.negative := FALSE;
+  WHILE y.count > 0 DO Divide(x, y, q, r); x := y; y := r END;
+  result := x
+END GCD;
+
+PROCEDURE PowerMod*(base, exponent, modulus: Number; VAR result: Number);
+VAR x, square, e, q: Number; bit: INTEGER;
+BEGIN
+  Set(x, 1); Divide(x, modulus, q, x); Divide(base, modulus, q, square); e := exponent;
+  WHILE e.count > 0 DO
+    DivideSmall(e, 2, bit);
+    IF bit = 1 THEN Multiply(x, square, x); Divide(x, modulus, q, x) END;
+    Multiply(square, square, square); Divide(square, modulus, q, square)
+  END;
+  result := x
+END PowerMod;
+
+(* x with a * x MOD |modulus| = 1 MOD |modulus|, for numbers without a common divisor. *)
+PROCEDURE Inverse*(a, modulus: Number; VAR result: Number);
+VAR r, s, t, u, q, x: Number;
+BEGIN
+  s := modulus; s.negative := FALSE; Divide(a, modulus, q, r);     (* u * a = r, t * a = s *)
+  Set(u, 1); Set(t, 0);
+  WHILE r.count > 0 DO
+    Divide(s, r, q, x); s := r; r := x;
+    Multiply(q, u, x); Subtract(t, x, x); t := u; u := x
+  END;
+  Divide(t, modulus, q, result);
+  Multiply(result, a, x); Set(t, 1); Subtract(x, t, x); Divide(x, modulus, q, x); ASSERT(x.count = 0)
+END Inverse;
+END Whole.

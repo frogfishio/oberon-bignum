@@ -1,0 +1,154 @@
+MODULE Main;
+(* The contract: values, statuses, limits, and outputs left alone on failure. *)
+IMPORT B := BigNum;
+
+CONST Max = 9223372036854775807; Min = -Max - 1;
+
+PROCEDURE Repeat(s: STRING; count: INTEGER): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN FOR i := 1 TO count DO text := text + s END
+RETURN text
+END Repeat;
+
+PROCEDURE Is(x: B.Integer; text: STRING): BOOLEAN;
+RETURN B.Format(x) = text
+END Is;
+
+PROCEDURE Values;
+VAR zero, a, b, c, q, r: B.Integer;
+BEGIN
+  ASSERT(Is(zero, "0") & (B.Sign(zero) = 0) & (B.BitLength(zero) = 0));
+  B.Negate(zero, a); ASSERT(B.Equal(a, zero) & (B.Sign(a) = 0));
+  B.FromInteger(5, a); b := a; B.Add(a, a, a);
+  ASSERT(Is(a, "10") & Is(b, "5"));                 (* assignment copied the value *)
+  B.Subtract(a, a, a); ASSERT(B.Equal(a, zero));
+  (* A result may also be an operand. *)
+  B.FromInteger(-1000000007, a); B.Multiply(a, a, a); ASSERT(Is(a, "1000000014000000049"));
+  B.Negate(a, a); ASSERT(Is(a, "-1000000014000000049")); B.Abs(a, a); ASSERT(Is(a, "1000000014000000049"));
+  B.FromInteger(-10, b); c := b;
+  ASSERT(B.DivMod(a, b, b, a) = B.Ok); ASSERT(Is(b, "-100000001400000004") & Is(a, "9"));
+  ASSERT(B.DivMod(b, c, c, b) = B.Ok); ASSERT(Is(c, "10000000140000001") & Is(b, "6"));
+  B.FromInteger(7, a); ASSERT(B.Power(a, 3, a) = B.Ok); ASSERT(Is(a, "343"));
+  ASSERT(B.PowerMod(a, a, a, a) = B.Ok); ASSERT(Is(a, "0"));
+  B.FromInteger(3, a); B.FromInteger(7, b); ASSERT(B.ModularInverse(a, b, b) = B.Ok); ASSERT(Is(b, "5"));
+  B.FromInteger(12, a); B.FromInteger(-18, b); B.GCD(a, b, b); ASSERT(Is(b, "6"));
+  ASSERT(B.Sqrt(a, a) = B.Ok); ASSERT(Is(a, "3"));
+  (* The same division as DIV and MOD. *)
+  B.FromInteger(-7, a); B.FromInteger(-3, b); ASSERT(B.DivMod(a, b, q, r) = B.Ok);
+  ASSERT(B.Modulo(a, b, b) = B.Ok); ASSERT(Is(b, "2"));
+  B.FromInteger(-3, b); ASSERT(B.Divide(a, b, a) = B.Ok); ASSERT(Is(a, "3"));
+  ASSERT(Is(q, "3") & Is(r, "2") & ((-7) DIV (-3) = 3) & ((-7) MOD (-3) = 2))
+END Values;
+
+PROCEDURE RoundTrip(value: INTEGER; text: STRING);
+VAR x, y: B.Integer; back: INTEGER;
+BEGIN
+  B.FromInteger(value, x); ASSERT(Is(x, text)); ASSERT(B.Parse(text, y) = B.Ok); ASSERT(B.Equal(x, y));
+  back := 1; ASSERT(B.ToInteger(x, back) = B.Ok); ASSERT(back = value)
+END RoundTrip;
+
+PROCEDURE NoInteger(text: STRING);
+VAR x: B.Integer; value: INTEGER;
+BEGIN
+  ASSERT(B.Parse(text, x) = B.Ok); value := 42;
+  ASSERT(B.ToInteger(x, value) = B.TooLarge); ASSERT(value = 42)
+END NoInteger;
+
+PROCEDURE Integers;
+BEGIN
+  RoundTrip(0, "0"); RoundTrip(-1, "-1"); RoundTrip(999999999, "999999999"); RoundTrip(1000000000, "1000000000");
+  RoundTrip(-1000000000, "-1000000000"); RoundTrip(-1000000001, "-1000000001");
+  RoundTrip(1000000000000000000, "1000000000000000000"); RoundTrip(-9000000000000000000, "-9000000000000000000");
+  RoundTrip(Max, "9223372036854775807"); RoundTrip(Min, "-9223372036854775808"); RoundTrip(Min + 1, "-9223372036854775807");
+  NoInteger("9223372036854775808"); NoInteger("-9223372036854775809"); NoInteger("10000000000000000000");
+  NoInteger("1000000000000000000000000000"); NoInteger("-1000000000000000000000000000")
+END Integers;
+
+PROCEDURE Refuse(text: STRING; radix, expected: INTEGER);
+VAR x: B.Integer;
+BEGIN
+  B.FromInteger(-42, x);
+  ASSERT(B.ParseRadix(text, radix, x) = expected); ASSERT(Is(x, "-42"));
+  IF radix = 10 THEN ASSERT(B.Parse(text, x) = expected); ASSERT(Is(x, "-42")) END
+END Refuse;
+
+PROCEDURE Accept(text: STRING; radix: INTEGER; expected: STRING);
+VAR x: B.Integer;
+BEGIN ASSERT(B.ParseRadix(text, radix, x) = B.Ok); ASSERT(Is(x, expected))
+END Accept;
+
+PROCEDURE Texts;
+BEGIN
+  Refuse("", 10, B.Syntax); Refuse("-", 10, B.Syntax); Refuse("+", 10, B.Syntax); Refuse("--1", 10, B.Syntax);
+  Refuse("+-1", 10, B.Syntax); Refuse(" 1", 10, B.Syntax); Refuse("1 ", 10, B.Syntax); Refuse("1_0", 10, B.Syntax);
+  Refuse("1.0", 10, B.Syntax); Refuse("1e3", 10, B.Syntax); Refuse("12-", 10, B.Syntax); Refuse("1\0", 10, B.Syntax);
+  Refuse("1/", 10, B.Syntax); Refuse("1:", 10, B.Syntax);               (* the characters beside 0 and 9 *)
+  Refuse("1/", 36, B.Syntax); Refuse("1:", 36, B.Syntax);
+  Refuse("\u{663}", 10, B.Syntax); Refuse("1\u{FF11}", 10, B.Syntax);     (* digits, but not ASCII *)
+  Refuse("0x10", 16, B.Syntax); Refuse("g", 16, B.Syntax); Refuse("2", 2, B.Syntax);
+  Refuse("a`", 36, B.Syntax); Refuse("z{", 36, B.Syntax); Refuse("A@", 36, B.Syntax); Refuse("Z[", 36, B.Syntax);
+  Refuse("1", 1, B.InvalidRange); Refuse("1", 37, B.InvalidRange); Refuse("1", 0, B.InvalidRange);
+  Refuse("1", Min, B.InvalidRange); Refuse("1", Max, B.InvalidRange); Refuse("", 1, B.InvalidRange);
+  Accept("+7", 10, "7"); Accept("-0", 10, "0"); Accept("-000", 10, "0"); Accept("007", 10, "7");
+  Accept("-FF", 16, "-255"); Accept("fF", 16, "255"); Accept("Zz", 36, "1295"); Accept("0000000000000000000001", 2, "1")
+END Texts;
+
+(* What Format wrote, Parse takes, however long it is. *)
+PROCEDURE Long;
+CONST Digits = 100000;
+VAR one, two, ten, top, over, x, y: B.Integer; data, kept: BYTES; text: STRING;
+BEGIN
+  B.FromInteger(1, one); B.FromInteger(2, two); B.FromInteger(10, ten);
+  ASSERT(B.Parse(Repeat("9", Digits), top) = B.Ok); ASSERT(B.Format(top) = Repeat("9", Digits));
+  ASSERT(B.Parse(Repeat("0", 2 * Digits) + "5", x) = B.Ok); ASSERT(Is(x, "5"));
+  Refuse(Repeat("9", 2 * Digits) + "x", 10, B.Syntax);
+  B.Add(top, one, over); text := "1" + Repeat("0", Digits); ASSERT(Is(over, text));
+  ASSERT(B.ParseRadix(B.FormatRadix(over, 16), 16, x) = B.Ok); ASSERT(B.Equal(x, over));
+  ASSERT(B.ToBytes(top, data) = B.Ok); B.FromBytes(data, x); ASSERT(B.Equal(x, top));
+  B.Negate(one, x); kept := data; ASSERT(B.ToBytes(x, data) = B.InvalidRange); ASSERT(data = kept);
+
+  ASSERT(B.Power(ten, Digits, x) = B.Ok); ASSERT(B.Equal(x, over)); ASSERT(B.Power(ten, -1, x) = B.InvalidRange);
+  ASSERT(B.Power(ten, Min, x) = B.InvalidRange); ASSERT(B.Equal(x, over));
+  B.Negate(one, y); ASSERT(B.Power(y, Max, x) = B.Ok); ASSERT(Is(x, "-1"));
+  ASSERT(B.Power(one, Max, x) = B.Ok); ASSERT(Is(x, "1"));
+  B.FromInteger(0, y); ASSERT(B.Power(y, Max, x) = B.Ok); ASSERT(Is(x, "0"))
+END Long;
+
+
+PROCEDURE Modular;
+CONST Bits = 5000;
+VAR zero, one, two, minus, below, at, x: B.Integer; q, r: B.Integer;
+BEGIN
+  B.FromInteger(1, one); B.FromInteger(2, two); B.FromInteger(-1, minus); B.FromInteger(42, x);
+  ASSERT(B.Power(two, Bits, at) = B.Ok); B.Subtract(at, one, below);
+  ASSERT(B.BitLength(below) = Bits); ASSERT(B.BitLength(at) = Bits + 1);
+  ASSERT(B.PowerMod(two, one, zero, x) = B.DivideByZero); ASSERT(B.PowerMod(two, minus, two, x) = B.InvalidRange);
+  ASSERT(B.Divide(two, zero, x) = B.DivideByZero); ASSERT(B.Modulo(two, zero, x) = B.DivideByZero);
+  ASSERT(B.ModularInverse(two, zero, x) = B.DivideByZero); ASSERT(B.ModularInverse(two, two, x) = B.NoInverse);
+  ASSERT(B.Sqrt(minus, x) = B.InvalidRange);
+  q := x; r := x; ASSERT(B.DivMod(one, zero, q, r) = B.DivideByZero); ASSERT(B.DivMod(zero, zero, q, r) = B.DivideByZero);
+  ASSERT(Is(x, "42") & Is(q, "42") & Is(r, "42"));
+  (* 2^5000 is 1 MOD 2^5000 - 1, so 2^5001 is 2. The exponent 2^5000 - 1 has as many bits. *)
+  B.FromInteger(Bits + 1, q); ASSERT(B.PowerMod(two, q, below, x) = B.Ok); ASSERT(Is(x, "2"));
+  B.FromInteger(3, q); ASSERT(B.PowerMod(two, below, q, x) = B.Ok); ASSERT(Is(x, "2"));
+  (* Twice 2^4999 is 1 MOD 2^5000 - 1. *)
+  ASSERT(B.ModularInverse(two, below, x) = B.Ok); ASSERT(B.Power(two, Bits - 1, q) = B.Ok); ASSERT(B.Equal(x, q));
+  B.GCD(zero, zero, x); ASSERT(Is(x, "0"))
+END Modular;
+
+PROCEDURE Descriptions;
+VAR i, j: INTEGER;
+BEGIN
+  FOR i := -1 TO B.NoInverse DO
+    ASSERT(LEN(B.Describe(i)) > 0);
+    FOR j := -1 TO i - 1 DO ASSERT(B.Describe(i) # B.Describe(j)) END
+  END;
+  ASSERT(B.Describe(99) = B.Describe(-1))
+END Descriptions;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Values; Integers; Texts; Long; Modular; Descriptions
+RETURN 0
+END main;
+END Main.

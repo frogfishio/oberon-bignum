@@ -1,0 +1,1162 @@
+(*! Does a number not fit INTEGER, or must a calculation with whole numbers be exact however long they get? Use this. Not for keys and
+    other secrets: the time of a calculation shows something about the numbers. *)
+(** Whole numbers of any length. An Integer is a plain value like an INTEGER: assign it, put it in a record, pass it on. A new variable is
+    0, and nothing has to be closed.
+
+    Results come last, and a result variable may also be an operand: Add(total, x, total). Procedures without a result cannot fail. The
+    others return a status, and unless it is Ok they leave your variables as they were.
+
+    There is no limit on the length except memory; the program traps if that runs out. A number from a stranger can take long, so check its
+    length first, with LEN(text) before `Parse` or with `BitLength`. The README says what long numbers cost. *)
+MODULE BigNum;
+IMPORT Managed := Bytes.Managed;
+
+CONST
+  Ok* = 0;
+  (** The text is not a whole number. *)
+  Syntax* = 1;
+  (** ToInteger: the number does not fit INTEGER. *)
+  TooLarge* = 2;
+  (** A radix that is not 2 to 36, or a negative number or exponent where none is allowed. *)
+  InvalidRange* = 3;
+  (** The divisor or the modulus is 0. *)
+  DivideByZero* = 4;
+  (** The number and the modulus have a common divisor above 1. *)
+  NoInverse* = 5;
+
+  Base = 1000000000;    (* one limb holds nine decimal digits *)   (* LIMITS.md#limbs *)
+  LimbDigits = 9;   (* LIMITS.md#limbs *)
+  Full = 8 * Base;      (* (Full + Base) * Base is still an INTEGER *)   (* LIMITS.md#limbs *)
+
+  (* Choices for speed, not limits: every number goes one way or the other, and the results are the same. Measured on an Apple M1 with
+     -O, in microseconds of CPU time. *)
+  Window = 288;         (* LIMITS.md#ways-to-the-result. limbs that an array holds; longer numbers are split until the parts fit, so a sum of 289 limbs takes twice as
+                           long as one of 288. Every call clears its arrays, which short numbers feel. A product for 288, 576 and 1,152:
+                           1.25, 1.47 and 2.0 at 1 limb, 13.7, 13.9 and 14.6 at 32, 10,400, 7,800 and 6,600 at 1,200 *)
+  ArrayFrom = 4;        (* LIMITS.md#ways-to-the-result. limbs from which a sum is made in arrays. For 1, 4 and never: 0.76, 0.56 and 0.55 at 1 limb, 3.7, 3.8
+                           and 6.1 at 32 *)
+  SplitQuotient = 144;  (* LIMITS.md#ways-to-the-result. limbs of a divisor from which a quotient is made of two of half the size; more than half of Window does not
+                           fit. For 36, 72 and 144: 2200, 1700 and 1300 at 288 limbs, no difference at 1,111 *)
+  SplitRadix = 128;     (* LIMITS.md#ways-to-the-result. limbs, a power of two, from which a number is split to change its radix. For 32, 64 and 128: 121, 113 and 59
+                           at 70 limbs, no difference from 140 on *)
+  SplitRoot = 8;        (* LIMITS.md#ways-to-the-result. limbs from which a square root starts from the root of the upper half. For 4 and 8: 54 and 40 at 6 limbs, no
+                           difference between 8, 16 and 32 *)
+  Word = 4294967296;    (* two to the 32nd: the largest small factor or divisor *)   (* LIMITS.md#small-factor *)
+
+TYPE
+  (* A magnitude is a BYTES of limbs, least significant first, four bytes to a
+     limb. The top limb is never zero, so zero is the empty magnitude and equal
+     numbers have equal fields. A zeroed variable is therefore 0. *)
+  (** A whole number. Compare two with `Equal` or `Compare`, since = does not work for records. *)
+  Integer* = RECORD negative: BOOLEAN; mag: BYTES END;
+
+  (* Collects limbs, least significant first, and drops zeros at the top. *)
+  Builder = RECORD
+    data: BYTES; block: ARRAY 256 OF BYTE;   (* LIMITS.md#arrays-of-limbs *)
+    used, zeros: INTEGER              (* bytes in block, zero limbs held back *)
+  END;
+
+  (* Limbs to read many times or change in place. Reading a BYTES is slow. *)
+  Limbs = ARRAY Window + 1 OF INTEGER;   (* one more for a carry *)
+  Wide = ARRAY 2 * Window + 1 OF INTEGER;   (* the square of such a number, with a carry. LIMITS.md#arrays-of-limbs *)
+  (* Two numbers in a chain of blocks, for ReduceLong. up leads to the higher limbs. *)
+  Block = POINTER TO RECORD p, q: Limbs; up, down: Block END;
+  Powers = ARRAY 64 OF BYTES;   (* LIMITS.md#powers-of-a-radix *)
+  Matrix = RECORD a, b, c, d: Integer END;
+
+(** A short English phrase for a status, without a capital and a full stop, so that it can stand after "error: ". *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  IF status = Ok THEN text := "no error"
+  ELSIF status = Syntax THEN text := "the text is not a whole number"
+  ELSIF status = TooLarge THEN text := "the number does not fit INTEGER"
+  ELSIF status = InvalidRange THEN text := "an argument is outside the accepted range"
+  ELSIF status = DivideByZero THEN text := "division by zero"
+  ELSIF status = NoInverse THEN text := "the number has no inverse for this modulus"
+  ELSE text := "unknown status"
+  END
+RETURN text
+END Describe;
+
+(* ---- Building and reading magnitudes ---- *)
+
+(* Give up the only reference, so + can extend the value in place. *)
+PROCEDURE Take(VAR data: BYTES): BYTES;
+VAR result, empty: BYTES;
+BEGIN result := data; data := empty
+RETURN result
+END Take;
+
+PROCEDURE PutByte(VAR b: Builder; value: INTEGER);
+BEGIN
+  IF b.used = LEN(b.block) THEN b.data := Take(b.data) + BYTES(b.block); b.used := 0 END;
+  b.block[b.used] := value; INC(b.used)
+END PutByte;
+
+PROCEDURE PutWord(VAR b: Builder; value: INTEGER);
+VAR at: INTEGER;
+BEGIN                                          (* a builder of words is always at a multiple of four *)
+  IF b.used = LEN(b.block) THEN b.data := Take(b.data) + BYTES(b.block); b.used := 0 END;
+  at := b.used; b.used := at + 4;
+  b.block[at] := value MOD 256; b.block[at + 1] := value DIV 256 MOD 256;
+  b.block[at + 2] := value DIV 65536 MOD 256; b.block[at + 3] := value DIV 16777216
+END PutWord;
+
+PROCEDURE Put(VAR b: Builder; limb: INTEGER);
+BEGIN
+  IF limb = 0 THEN INC(b.zeros)
+  ELSE
+    WHILE b.zeros > 0 DO PutWord(b, 0); DEC(b.zeros) END;
+    PutWord(b, limb)
+  END
+END Put;
+
+PROCEDURE Finish(VAR b: Builder): BYTES;
+VAR rest: BYTES;
+BEGIN ASSERT(Managed.Freeze(b.block, b.used, rest) = Managed.Ok)
+RETURN Take(b.data) + rest
+END Finish;
+
+PROCEDURE Count(m: BYTES): INTEGER;
+RETURN LEN(m) DIV 4
+END Count;
+
+(* Limbs above the top one read as zero. *)
+PROCEDURE Limb(m: BYTES; i: INTEGER): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  value := 0; i := 4 * i;
+  IF i < LEN(m) THEN value := m[i] + 256 * (m[i + 1] + 256 * (m[i + 2] + 256 * m[i + 3])) END
+RETURN value
+END Limb;
+
+(* Turn limbs collected from the most significant end into a magnitude.
+   Count includes any zero limbs the builder dropped from the low end. *)
+PROCEDURE Reversed(m: BYTES; count: INTEGER): BYTES;
+VAR b: Builder; i: INTEGER;
+BEGIN FOR i := count - 1 TO 0 BY -1 DO Put(b, Limb(m, i)) END
+RETURN Finish(b)
+END Reversed;
+
+(* The limbs of m from the one at first, at most count of them, as a magnitude *)
+PROCEDURE Part(m: BYTES; first, count: INTEGER): BYTES;
+VAR b: Builder; i, last: INTEGER;
+BEGIN
+  last := first + count; IF last > Count(m) THEN last := Count(m) END;
+  IF (first = 0) & (last = Count(m)) THEN b.data := m
+  ELSE
+    i := 4 * last; WHILE (i > 4 * first) & (m[i - 1] = 0) & (m[i - 2] = 0) & (m[i - 3] = 0) & (m[i - 4] = 0) DO DEC(i, 4) END;
+    last := i; FOR i := 4 * first TO last - 1 DO PutByte(b, m[i]) END
+  END
+RETURN Finish(b)
+END Part;
+
+PROCEDURE Zeros(count: INTEGER): BYTES;        (* limbs *)
+VAR block: ARRAY 256 OF BYTE; data, rest: BYTES;   (* LIMITS.md#arrays-of-limbs *)
+BEGIN
+  count := 4 * count; WHILE count > LEN(block) DO data := Take(data) + BYTES(block); DEC(count, LEN(block)) END;
+  ASSERT(Managed.Freeze(block, count, rest) = Managed.Ok)
+RETURN Take(data) + rest
+END Zeros;
+
+(* low + high * Base to the power count, for a low of at most count limbs *)
+PROCEDURE Joined(low: BYTES; count: INTEGER; high: BYTES): BYTES;
+VAR result: BYTES;
+BEGIN
+  IF LEN(high) = 0 THEN result := low
+  ELSIF LEN(low) = 4 * count THEN result := low + high
+  ELSE result := low + Zeros(count - Count(low)) + high
+  END
+RETURN result
+END Joined;
+
+PROCEDURE Digits(m: BYTES): INTEGER;
+VAR digits, top: INTEGER;
+BEGIN
+  digits := 0;
+  IF LEN(m) > 0 THEN
+    digits := (Count(m) - 1) * LimbDigits; top := Limb(m, Count(m) - 1);
+    WHILE top > 0 DO INC(digits); top := top DIV 10 END
+  END
+RETURN digits
+END Digits;
+
+(* At most Window limbs *)
+PROCEDURE Load(VAR x: Limbs; m: BYTES);
+VAR i: INTEGER; data: ARRAY 4 * Window OF BYTE;   (* LIMITS.md#arrays-of-limbs *)
+BEGIN
+  data := m;
+  FOR i := 0 TO Count(m) - 1 DO
+    x[i] := data[4 * i] + 256 * (data[4 * i + 1] + 256 * (data[4 * i + 2] + 256 * data[4 * i + 3]))
+  END
+END Load;
+
+(* The lowest count limbs of x as a magnitude *)
+PROCEDURE Pack(x: Limbs; count: INTEGER): BYTES;
+VAR data: ARRAY 4 * (Window + 1) OF BYTE; result: BYTES; i, value: INTEGER;   (* LIMITS.md#arrays-of-limbs *)
+BEGIN
+  WHILE (count > 0) & (x[count - 1] = 0) DO DEC(count) END;
+  FOR i := 0 TO count - 1 DO
+    value := x[i]; data[4 * i] := value MOD 256; data[4 * i + 1] := value DIV 256 MOD 256;
+    data[4 * i + 2] := value DIV 65536 MOD 256; data[4 * i + 3] := value DIV 16777216
+  END;
+  ASSERT(Managed.Freeze(data, 4 * count, result) = Managed.Ok)
+RETURN result
+END Pack;
+
+(* ---- Arithmetic on magnitudes ---- *)
+
+PROCEDURE CompareMag(a, b: BYTES): INTEGER;
+VAR i, order: INTEGER;
+BEGIN
+  order := Count(a) - Count(b); i := Count(a);
+  WHILE (order = 0) & (i > 0) DO DEC(i); order := Limb(a, i) - Limb(b, i) END;
+  IF order > 0 THEN order := 1 ELSIF order < 0 THEN order := -1 END
+RETURN order
+END CompareMag;
+
+(* a + factor * b in arrays, for at most Window limbs, a factor of 1 or -1 and no negative result *)
+PROCEDURE AddShort(a, b: BYTES; count, factor: INTEGER): BYTES;
+VAR x, y: Limbs; i, sum: INTEGER;
+BEGIN
+  Load(x, a); Load(y, b); sum := 0;
+  FOR i := 0 TO count DO                       (* one more for the last carry *)
+    sum := sum + x[i] + factor * y[i];
+    IF sum >= Base THEN x[i] := sum - Base; sum := 1 ELSIF sum < 0 THEN x[i] := sum + Base; sum := -1 ELSE x[i] := sum; sum := 0 END
+  END;
+  ASSERT(sum = 0)
+RETURN Pack(x, count + 1)
+END AddShort;
+
+PROCEDURE AddMag(a, b: BYTES): BYTES;
+VAR out: Builder; result: BYTES; i, count, sum: INTEGER;
+BEGIN
+  count := Count(a); IF Count(b) > count THEN count := Count(b) END;
+  IF (count >= ArrayFrom) & (count <= Window) THEN result := AddShort(a, b, count, 1)
+  ELSE
+    sum := 0;
+    FOR i := 0 TO count DO                     (* one more for the last carry *)
+      sum := sum + Limb(a, i) + Limb(b, i);
+      Put(out, sum MOD Base); sum := sum DIV Base
+    END;
+    result := Finish(out)
+  END
+RETURN result
+END AddMag;
+
+(* a - b, for a >= b *)
+PROCEDURE SubtractMag(a, b: BYTES): BYTES;
+VAR out: Builder; result: BYTES; i, value: INTEGER;
+BEGIN
+  IF (Count(a) >= ArrayFrom) & (Count(a) <= Window) THEN result := AddShort(a, b, Count(a), -1)
+  ELSE
+    value := 0;
+    FOR i := 0 TO Count(a) - 1 DO
+      value := value + Limb(a, i) - Limb(b, i);
+      Put(out, value MOD Base); value := value DIV Base   (* 0, or -1 to borrow *)
+    END;
+    ASSERT(value = 0); result := Finish(out)
+  END
+RETURN result
+END SubtractMag;
+
+(* Add x[i] * y[column - i] for i from first to last. Low stays below
+   Full * Base after every product, so no sum of products can overflow. High
+   counts the part moved out of it, in Base. *)
+PROCEDURE AddColumn(x, y: Limbs; column, first, last: INTEGER; VAR lowOut, highOut: INTEGER);
+VAR i, low, high: INTEGER;
+BEGIN
+  low := lowOut; high := highOut;
+  FOR i := first TO last DO
+    low := low + x[i] * y[column - i];
+    IF low >= Full * Base THEN DEC(low, Full * Base); INC(high, Full) END
+  END;
+  lowOut := low; highOut := high
+END AddColumn;
+
+PROCEDURE MultiplyShort(a, b: BYTES): BYTES;   (* at most Window limbs each *)
+VAR x, y: Limbs; out: Builder; column, first, last, low, high, carry: INTEGER;
+BEGIN
+  carry := 0; Load(x, a); Load(y, b);
+  FOR column := 0 TO Count(a) + Count(b) - 1 DO
+    low := carry MOD Base; high := carry DIV Base;
+    first := column - Count(b) + 1; IF first < 0 THEN first := 0 END;
+    last := column; IF last >= Count(a) THEN last := Count(a) - 1 END;
+    AddColumn(x, y, column, first, last, low, high);
+    Put(out, low MOD Base); carry := high + low DIV Base
+  END
+RETURN Finish(out)
+END MultiplyShort;
+
+PROCEDURE MultiplyMag(a, b: BYTES): BYTES;
+VAR result, low, middle, high, a1, b1: BYTES; half, size, i: INTEGER;
+BEGIN
+  IF LEN(a) > LEN(b) THEN high := a; a := b; b := high; high := result END;
+  IF LEN(a) = 0 THEN                           (* 0 *)
+  ELSIF Count(b) <= Window THEN result := MultiplyShort(a, b)
+  ELSIF 2 * Count(a) <= Count(b) + 1 THEN      (* unequal: take b in parts, about as long as a *)   (* LIMITS.md#highest-limbs *)
+    size := Count(a); IF size < Window THEN size := Window END; i := 0;
+    WHILE i < Count(b) DO
+      high := AddMag(high, MultiplyMag(a, Part(b, i, size))); INC(i, size);
+      IF i < Count(b) THEN
+        low := Part(high, 0, size); result := Take(result) + low; result := Take(result) + Zeros(size - Count(low));
+        high := Part(high, size, Count(high))
+      END
+    END;
+    result := Take(result) + high
+  ELSE                                         (* Karatsuba: three products of half the size in place of four *)
+    half := (Count(b) + 1) DIV 2;
+    a1 := Part(a, half, half); b1 := Part(b, half, half); a := Part(a, 0, half); b := Part(b, 0, half);
+    low := MultiplyMag(a, b); high := MultiplyMag(a1, b1);
+    middle := SubtractMag(SubtractMag(MultiplyMag(AddMag(a, a1), AddMag(b, b1)), low), high);
+    middle := AddMag(middle, Part(low, half, half));
+    result := Joined(Part(low, 0, half), half, AddMag(middle, Joined(result, half, high)))
+  END
+RETURN result
+END MultiplyMag;
+
+(* a * factor + extra, for 0 <= factor, extra <= Word *)
+PROCEDURE Scale(a: BYTES; factor, extra: INTEGER): BYTES;
+VAR out: Builder; i: INTEGER;
+BEGIN
+  FOR i := 0 TO Count(a) - 1 DO
+    extra := extra + Limb(a, i) * factor;
+    Put(out, extra MOD Base); extra := extra DIV Base
+  END;
+  WHILE extra > 0 DO Put(out, extra MOD Base); extra := extra DIV Base END
+RETURN Finish(out)
+END Scale;
+
+(* The magnitude of 0 <= value <= Word *)
+PROCEDURE Small(value: INTEGER): BYTES;
+VAR none: BYTES;
+RETURN Scale(none, 0, value)
+END Small;
+
+(* a DIV divisor, for 0 < divisor <= Word *)
+PROCEDURE DivideSmall(a: BYTES; divisor: INTEGER; VAR rest: INTEGER): BYTES;
+VAR out: Builder; i: INTEGER;
+BEGIN
+  rest := 0;
+  FOR i := Count(a) - 1 TO 0 BY -1 DO
+    rest := rest * Base + Limb(a, i);
+    Put(out, rest DIV divisor); rest := rest MOD divisor
+  END
+RETURN Reversed(Finish(out), Count(a))
+END DivideSmall;
+
+(* In the next four procedures d has n limbs, two or more, the top one at least
+   Base DIV 2. The part being divided is the n + 1 limbs of a from limb at up,
+   and it is less than d * Base. *)
+
+(* The quotient limb of the part by d, or one more than it. *)
+PROCEDURE Estimate(a, d: ARRAY OF INTEGER; n, at: INTEGER): INTEGER;
+VAR top, guess, rest: INTEGER;
+BEGIN
+  top := d[n - 1]; rest := a[at + n] * Base + a[at + n - 1];
+  guess := rest DIV top; rest := rest MOD top;
+  WHILE (rest < Base) & ((guess >= Base) OR (guess * d[n - 2] > rest * Base + a[at + n - 2])) DO   (* LIMITS.md#highest-limbs *)
+    DEC(guess); INC(rest, top)
+  END
+RETURN guess
+END Estimate;
+
+(* Subtract factor * d from the n limbs of a from limb at up. The carry out is 0
+   or less. *)
+PROCEDURE SubtractRow(VAR a: ARRAY OF INTEGER; d: ARRAY OF INTEGER; n, at, factor: INTEGER; VAR carryOut: INTEGER);
+VAR i, value, carry: INTEGER;
+BEGIN
+  carry := 0;
+  FOR i := 0 TO n - 1 DO
+    value := carry + a[at + i] - factor * d[i]; carry := value DIV Base;
+    a[at + i] := value - carry * Base
+  END;
+  carryOut := carry
+END SubtractRow;
+
+(* Take factor * d from the part. The result is TRUE when that was too much, and
+   then the limbs left are too large by Base to the power n + 1. *)
+PROCEDURE SubtractScaled(VAR a: ARRAY OF INTEGER; d: ARRAY OF INTEGER; n, at, factor: INTEGER): BOOLEAN;
+VAR value: INTEGER;
+BEGIN
+  SubtractRow(a, d, n, at, factor, value);
+  value := value + a[at + n]; a[at + n] := value MOD Base
+RETURN value < 0
+END SubtractScaled;
+
+(* Undo one subtraction too many: add d back and drop the carry it causes. *)
+PROCEDURE AddBack(VAR a: ARRAY OF INTEGER; d: ARRAY OF INTEGER; n, at: INTEGER);
+VAR i, sum: INTEGER;
+BEGIN
+  sum := 0;
+  FOR i := 0 TO n - 1 DO
+    sum := sum + a[at + i] + d[i];
+    a[at + i] := sum MOD Base; sum := sum DIV Base
+  END;
+  sum := sum + a[at + n]; ASSERT(sum = Base); a[at + n] := 0
+END AddBack;
+
+(* w * factor in place, where the result still fits in count limbs *)
+PROCEDURE ScaleUp(VAR w: ARRAY OF INTEGER; count, factor: INTEGER);
+VAR i, value: INTEGER;
+BEGIN
+  value := 0;
+  FOR i := 0 TO count - 1 DO
+    value := value + w[i] * factor;
+    w[i] := value MOD Base; value := value DIV Base
+  END;
+  ASSERT(value = 0)
+END ScaleUp;
+
+(* Limbs first to last of w as a magnitude *)
+PROCEDURE Extract(w: ARRAY OF INTEGER; first, last: INTEGER): BYTES;
+VAR out: Builder; i: INTEGER;
+BEGIN FOR i := first TO last DO Put(out, w[i]) END
+RETURN Finish(out)
+END Extract;
+
+(* Knuth, The Art of Computer Programming, volume 2, 4.3.1, algorithm D. Each
+   step clears the top limb of its part, and the quotient limb is kept there. *)
+PROCEDURE DivideRows(VAR x, y: ARRAY OF INTEGER; n, count, scale: INTEGER; VAR quotient, rest: BYTES);
+VAR i, guess, value: INTEGER;
+BEGIN
+  ScaleUp(x, count, scale); ScaleUp(y, n, scale);
+  FOR i := count - 1 - n TO 0 BY -1 DO
+    guess := Estimate(x, y, n, i);
+    IF SubtractScaled(x, y, n, i, guess) THEN DEC(guess); AddBack(x, y, n, i) END;
+    x[i + n] := guess
+  END;
+  quotient := Extract(x, n, count - 1);
+  value := 0;                                  (* undo the scaling of the remainder *)
+  FOR i := n - 1 TO 0 BY -1 DO
+    value := value * Base + x[i];
+    x[i] := value DIV scale; value := value MOD scale
+  END;
+  ASSERT(value = 0);
+  rest := Extract(x, 0, n - 1)
+END DivideRows;
+
+PROCEDURE DivideShort(a, d: BYTES; VAR quotient, rest: BYTES);   (* a has at most Window limbs, and d at least two *)
+VAR x, y: Limbs;
+BEGIN
+  Load(x, a); Load(y, d); DivideRows(x, y, Count(d), Count(a) + 1, Base DIV (Limb(d, Count(d) - 1) + 1), quotient, rest)
+END DivideShort;
+
+(* At most Window limbs into x, from limb at up *)
+PROCEDURE LoadAt(VAR x: Wide; at: INTEGER; m: BYTES);
+VAR y: Limbs; i: INTEGER;                      (* a new y, since Load leaves what is above the limbs of m *)
+BEGIN Load(y, m); FOR i := 0 TO Window - 1 DO x[at + i] := y[i] END
+END LoadAt;
+
+(* As DivideShort, for an a of up to twice Window limbs, such as the square of a d of up to Window. *)
+PROCEDURE DivideWide(a, d: BYTES; VAR quotient, rest: BYTES);
+VAR x: Wide; y: Limbs;
+BEGIN
+  LoadAt(x, 0, Part(a, 0, Window)); LoadAt(x, Window, Part(a, Window, Window)); Load(y, d);
+  DivideRows(x, y, Count(d), Count(a) + 1, Base DIV (Limb(d, Count(d) - 1) + 1), quotient, rest)
+END DivideWide;
+
+(* Burnikel and Ziegler, Fast Recursive Division, 1998. For a < d * Base to the
+   power n, and a d of n limbs with the top one at least Base DIV 2. Divide by the upper half of d, twice, and correct for
+   the lower half. A quotient found so is at most two too large. *)
+PROCEDURE DivideHalves(a, d: BYTES; n: INTEGER; VAR quotient, rest: BYTES);
+VAR upper, lower, left, q, product, first, none: BYTES; half, step: INTEGER;
+BEGIN
+  IF CompareMag(a, d) < 0 THEN quotient := none; rest := a
+  ELSIF n < SplitQuotient THEN DivideShort(a, d, quotient, rest)
+  ELSE
+    half := n DIV 2; upper := Part(d, half, half); lower := Part(d, 0, half); left := Part(a, n, n);
+    FOR step := 1 TO 0 BY -1 DO                (* left < d. Bring down the next half of a. *)
+      IF CompareMag(Part(left, half, half), upper) < 0 THEN DivideHalves(left, upper, half, q, left)
+      ELSE                                     (* the quotient would not fit half: take the largest that does *)
+        q := SubtractMag(Joined(none, half, Small(1)), Small(1));
+        left := SubtractMag(AddMag(left, upper), Joined(none, half, upper))
+      END;
+      left := Joined(Part(a, step * half, half), half, left); product := MultiplyMag(q, lower);
+      WHILE CompareMag(left, product) < 0 DO q := SubtractMag(q, Small(1)); left := AddMag(left, d) END;
+      left := SubtractMag(left, product); IF step = 1 THEN first := q END
+    END;
+    quotient := Joined(q, half, first); rest := left
+  END
+END DivideHalves;
+
+(* a >= d, and d has at least two limbs. Make d and a larger by the same factor so that the top limb of d is at least Base DIV 2 and
+   its limbs can be halved often enough. Then divide a in parts, the top one first. *)
+PROCEDURE DivideLong(a, d: BYTES; VAR quotient, rest: BYTES);
+VAR out: Builder; q, left, none: BYTES; scale, shift, n, size, i, k, skip: INTEGER;
+BEGIN
+  scale := Base DIV (Limb(d, Count(d) - 1) + 1); n := Count(d); size := 1;
+  WHILE n >= SplitQuotient DO n := (n + 1) DIV 2; size := 2 * size END;
+  n := n * size; shift := n - Count(d);
+  a := Joined(none, shift, Scale(a, scale, 0)); d := Joined(none, shift, Scale(d, scale, 0));
+  IF n < SplitQuotient THEN size := Window - n ELSE size := n END;
+  i := (Count(a) + size - 1) DIV size * size; k := i;
+  WHILE i > 0 DO
+    DEC(i, size); DivideHalves(Joined(Part(a, i, size), size, left), d, n, q, left);
+    FOR skip := size - 1 TO 0 BY -1 DO Put(out, Limb(q, skip)) END
+  END;
+  quotient := Reversed(Finish(out), k); rest := DivideSmall(Part(left, shift, n), scale, skip); ASSERT(skip = 0)
+END DivideLong;
+
+
+(* d is not zero. *)
+PROCEDURE DivideMag(a, d: BYTES; VAR quotient, rest: BYTES);
+VAR small: INTEGER; none: BYTES;
+BEGIN
+  IF CompareMag(a, d) < 0 THEN quotient := none; rest := a
+  ELSIF Count(d) = 1 THEN
+    quotient := DivideSmall(a, Limb(d, 0), small); rest := Small(small)
+  ELSIF Count(a) <= Window THEN DivideShort(a, d, quotient, rest)
+  ELSIF (Count(a) <= 2 * Window) & (Count(d) <= Window) THEN DivideWide(a, d, quotient, rest)
+  ELSE DivideLong(a, d, quotient, rest)
+  END
+END DivideMag;
+
+(* ---- Changing the radix ---- *)
+
+(* The digits of a number in another radix, 2 to Word, are kept like limbs, least significant first. A long number is split at a power
+   of the radix, and each part again, so that the work grows like that of a product. Power[k] is the radix to the SplitRadix * 2^k. *)
+
+PROCEDURE FirstPower(radix: INTEGER; VAR power: Powers);
+VAR size: INTEGER;
+BEGIN size := 1; power[0] := Small(radix); WHILE size < SplitRadix DO power[0] := MultiplyMag(power[0], power[0]); size := 2 * size END
+END FirstPower;
+
+(* a is below the square of power[k]; for k = -1 it has few limbs. *)
+PROCEDURE DigitsOf(a: BYTES; radix, k: INTEGER; power: Powers): BYTES;
+VAR x: Limbs; out: Builder; result, upper, lower: BYTES; i, n, rest, value: INTEGER;
+BEGIN
+  IF k < 0 THEN
+    n := Count(a); Load(x, a);
+    WHILE n > 0 DO
+      rest := 0;
+      FOR i := n - 1 TO 0 BY -1 DO value := rest * Base + x[i]; x[i] := value DIV radix; rest := value - x[i] * radix END;
+      Put(out, rest); IF x[n - 1] = 0 THEN DEC(n) END
+    END;
+    result := Finish(out)
+  ELSIF CompareMag(a, power[k]) < 0 THEN result := DigitsOf(a, radix, k - 1, power)
+  ELSE
+    DivideMag(a, power[k], upper, lower);
+    result := Joined(DigitsOf(lower, radix, k - 1, power), LSL(SplitRadix, k), DigitsOf(upper, radix, k - 1, power))
+  END
+RETURN result
+END DigitsOf;
+
+PROCEDURE ConvertOther(a: BYTES; radix: INTEGER): BYTES;
+VAR power: Powers; k: INTEGER;
+BEGIN
+  k := -1;
+  IF Count(a) >= SplitRadix THEN
+    FirstPower(radix, power); k := 0;
+    WHILE 2 * Count(power[k]) - 1 <= Count(a) DO power[k + 1] := MultiplyMag(power[k], power[k]); INC(k) END
+  END
+RETURN DigitsOf(a, radix, k, power)
+END ConvertOther;
+
+PROCEDURE Convert(a: BYTES; radix: INTEGER): BYTES;
+BEGIN IF radix # Base THEN a := ConvertOther(a, radix) END
+RETURN a
+END Convert;
+
+(* The value of at most SplitRadix * 2^(k + 1) digits *)
+PROCEDURE ValueOf(digits: BYTES; radix, k: INTEGER; power: Powers): BYTES;
+VAR result: BYTES; i, split: INTEGER;
+BEGIN
+  IF k < 0 THEN FOR i := Count(digits) - 1 TO 0 BY -1 DO result := Scale(result, radix, Limb(digits, i)) END
+  ELSE
+    split := LSL(SplitRadix, k);
+    result := AddMag(MultiplyMag(ValueOf(Part(digits, split, split), radix, k - 1, power), power[k]), ValueOf(Part(digits, 0, split), radix, k - 1, power))
+  END
+RETURN result
+END ValueOf;
+
+PROCEDURE ValueOther(digits: BYTES; radix: INTEGER): BYTES;
+VAR power: Powers; k: INTEGER;
+BEGIN
+  k := -1;
+  IF Count(digits) > SplitRadix THEN
+    FirstPower(radix, power); k := 0;
+    WHILE LSL(SplitRadix, k + 1) < Count(digits) DO power[k + 1] := MultiplyMag(power[k], power[k]); INC(k) END
+  END
+RETURN ValueOf(digits, radix, k, power)
+END ValueOther;
+
+(* The opposite of Convert *)
+PROCEDURE Value(digits: BYTES; radix: INTEGER): BYTES;
+BEGIN IF radix # Base THEN digits := ValueOther(digits, radix) END
+RETURN digits
+END Value;
+
+(* ---- Signed numbers ---- *)
+
+PROCEDURE One(mag: BYTES): BOOLEAN;
+RETURN (LEN(mag) = 4) & (Limb(mag, 0) = 1)
+END One;
+
+PROCEDURE Set(VAR x: Integer; negative: BOOLEAN; mag: BYTES);
+BEGIN x.negative := negative & (LEN(mag) > 0); x.mag := mag
+END Set;
+
+(** x := value, for any INTEGER. *)
+PROCEDURE FromInteger*(value: INTEGER; VAR x: Integer);
+VAR out: Builder; negative: BOOLEAN; limb: INTEGER;
+BEGIN
+  negative := value < 0;
+  WHILE value # 0 DO                           (* never negate: -2^63 has no opposite *)
+    limb := value MOD Base;
+    IF negative & (limb > 0) THEN limb := Base - limb; INC(value, limb) END;
+    Put(out, limb); value := value DIV Base
+  END;
+  Set(x, negative, Finish(out))
+END FromInteger;
+
+(** The number as an INTEGER. TooLarge if it does not fit; then `value` is unchanged. *)
+PROCEDURE ToInteger*(x: Integer; VAR value: INTEGER): INTEGER;
+CONST Top = 9; Rest = 223372036854775807;      (* 2^63 - 1 = Top * Base^2 + Rest *)   (* LIMITS.md#range-of-integer *)
+VAR status, top, rest, limit: INTEGER;
+BEGIN
+  status := TooLarge;
+  IF Count(x.mag) <= 3 THEN   (* LIMITS.md#range-of-integer *)
+    top := Limb(x.mag, 2); rest := Limb(x.mag, 1) * Base + Limb(x.mag, 0);
+    limit := Rest; IF x.negative THEN INC(limit) END;
+    IF (top < Top) OR ((top = Top) & (rest <= limit)) THEN
+      IF x.negative THEN value := -(top * (Base * Base)) - rest ELSE value := top * (Base * Base) + rest END;
+      status := Ok
+    END
+  END
+RETURN status
+END ToInteger;
+
+(** -1, 0 or 1. *)
+PROCEDURE Sign*(x: Integer): INTEGER;
+VAR sign: INTEGER;
+BEGIN
+  IF x.negative THEN sign := -1 ELSIF LEN(x.mag) > 0 THEN sign := 1 ELSE sign := 0 END
+RETURN sign
+END Sign;
+
+(** -1 if a < b, 0 if they are equal, 1 if a > b. *)
+PROCEDURE Compare*(a, b: Integer): INTEGER;
+VAR order: INTEGER;
+BEGIN
+  IF a.negative # b.negative THEN order := 1; IF a.negative THEN order := -1 END
+  ELSIF a.negative THEN order := CompareMag(b.mag, a.mag)
+  ELSE order := CompareMag(a.mag, b.mag)
+  END
+RETURN order
+END Compare;
+
+(** Whether a = b. *)
+PROCEDURE Equal*(a, b: Integer): BOOLEAN;
+RETURN (a.negative = b.negative) & (a.mag = b.mag)
+END Equal;
+
+(** result := -a. *)
+PROCEDURE Negate*(a: Integer; VAR result: Integer);
+BEGIN Set(result, ~a.negative, a.mag)
+END Negate;
+
+(** result := a without its sign. *)
+PROCEDURE Abs*(a: Integer; VAR result: Integer);
+BEGIN Set(result, FALSE, a.mag)
+END Abs;
+
+PROCEDURE AddSigned(a, b: Integer; negateB: BOOLEAN; VAR result: Integer);
+VAR negative: BOOLEAN;
+BEGIN
+  negative := b.negative # negateB;            (* the sign b is added with *)
+  IF a.negative = negative THEN Set(result, negative, AddMag(a.mag, b.mag))
+  ELSIF CompareMag(a.mag, b.mag) >= 0 THEN Set(result, a.negative, SubtractMag(a.mag, b.mag))
+  ELSE Set(result, negative, SubtractMag(b.mag, a.mag))
+  END
+END AddSigned;
+
+(** sum := a + b. *)
+PROCEDURE Add*(a, b: Integer; VAR sum: Integer);
+BEGIN AddSigned(a, b, FALSE, sum)
+END Add;
+
+(** difference := a - b. *)
+PROCEDURE Subtract*(a, b: Integer; VAR difference: Integer);
+BEGIN AddSigned(a, b, TRUE, difference)
+END Subtract;
+
+(** product := a * b. *)
+PROCEDURE Multiply*(a, b: Integer; VAR product: Integer);
+BEGIN Set(product, a.negative # b.negative, MultiplyMag(a.mag, b.mag))
+END Multiply;
+
+(** Quotient and remainder, as DIV and MOD give them: a = quotient * b + remainder, and the remainder is from 0 to |b| - 1, also for a
+    negative `a` or `b`. Give two different variables; with the same one twice, it holds the remainder. DivideByZero. *)
+PROCEDURE DivMod*(a, b: Integer; VAR quotient, remainder: Integer): INTEGER;
+VAR q, r: BYTES; negative: BOOLEAN; status: INTEGER;
+BEGIN
+  IF LEN(b.mag) = 0 THEN status := DivideByZero
+  ELSE
+    negative := a.negative # b.negative;
+    DivideMag(a.mag, b.mag, q, r);
+    IF a.negative & (LEN(r) > 0) THEN q := AddMag(q, Small(1)); r := SubtractMag(b.mag, r) END;
+    Set(quotient, negative, q); Set(remainder, FALSE, r); status := Ok
+  END
+RETURN status
+END DivMod;
+
+(** Only the quotient of `DivMod`. DivideByZero. *)
+PROCEDURE Divide*(a, b: Integer; VAR quotient: Integer): INTEGER;
+VAR skip: Integer;
+RETURN DivMod(a, b, quotient, skip)
+END Divide;
+
+(** Only the remainder of `DivMod`. DivideByZero. *)
+PROCEDURE Modulo*(a, b: Integer; VAR remainder: Integer): INTEGER;
+VAR skip: Integer;
+RETURN DivMod(a, b, skip, remainder)
+END Modulo;
+
+(* ---- Text and bytes ---- *)
+
+(* The largest power of radix that is at most Word, and its exponent. *)
+PROCEDURE Chunk(radix: INTEGER; VAR power, digits: INTEGER);
+BEGIN
+  power := radix; digits := 1;
+  WHILE power * radix <= Word DO power := power * radix; INC(digits) END
+END Chunk;
+
+PROCEDURE DigitOf(c: CHAR): INTEGER;
+VAR code, digit: INTEGER;
+BEGIN
+  code := ORD(c); digit := 99;
+  IF (code >= 48) & (code <= 57) THEN digit := code - 48
+  ELSIF (code >= 97) & (code <= 122) THEN digit := code - 87
+  ELSIF (code >= 65) & (code <= 90) THEN digit := code - 55
+  END
+RETURN digit
+END DigitOf;
+
+(** A number in the given radix, 2 to 36: `Parse` for hexadecimal and others. Letters may be large or small; there is no prefix such as 0x.
+    Syntax, or InvalidRange for another radix. *)
+PROCEDURE ParseRadix*(text: STRING; radix: INTEGER; VAR x: Integer): INTEGER;
+VAR out: Builder; start, from, i, k, value, power, digits, status: INTEGER; negative: BOOLEAN;
+BEGIN
+  status := Ok; negative := FALSE; start := 0;
+  IF (radix < 2) OR (radix > 36) THEN status := InvalidRange   (* LIMITS.md#radix *)
+  ELSE
+    IF LEN(text) > 0 THEN
+      negative := text[0] = "-";
+      IF negative OR (text[0] = "+") THEN start := 1 END
+    END;
+    i := start;
+    WHILE (i < LEN(text)) & (DigitOf(text[i]) < radix) DO INC(i) END;
+    IF (i < LEN(text)) OR (i = start) THEN status := Syntax END
+  END;
+  IF status = Ok THEN
+    Chunk(radix, power, digits); i := LEN(text);
+    WHILE i > start DO                         (* the last digits first, a limb at a time *)
+      from := i - digits; IF from < start THEN from := start END;
+      value := 0; FOR k := from TO i - 1 DO value := value * radix + DigitOf(text[k]) END;
+      Put(out, value); i := from
+    END;
+    Set(x, negative, Value(Finish(out), power))
+  END
+RETURN status
+END ParseRadix;
+
+(** Read a decimal number: an optional + or -, then digits and nothing else, no spaces and no separators. It takes back whatever `Format`
+    wrote. Syntax if it is something else. *)
+PROCEDURE Parse*(text: STRING; VAR x: Integer): INTEGER;
+RETURN ParseRadix(text, 10, x)   (* LIMITS.md#radix *)
+END Parse;
+
+(** The number in the given radix, with small letters and without zeros in front. Traps if the radix is not 2 to 36. *)
+PROCEDURE FormatRadix*(x: Integer; radix: INTEGER): STRING;
+VAR chunks: BYTES; text, letters: STRING; block: ARRAY 513 OF CHAR; piece: ARRAY 32 OF CHAR; used, i, j, value, power, digits: INTEGER;   (* LIMITS.md#digits-in-parts *)
+BEGIN
+  ASSERT((radix >= 2) & (radix <= 36)); letters := "0123456789abcdefghijklmnopqrstuvwxyz";   (* LIMITS.md#radix *)
+  Chunk(radix, power, digits); chunks := Convert(x.mag, power); used := 0;
+  IF x.negative THEN text := "-" ELSIF LEN(chunks) = 0 THEN text := "0" END;
+  FOR i := Count(chunks) - 1 TO 0 BY -1 DO
+    value := Limb(chunks, i); j := 0;
+    WHILE (value > 0) OR ((j < digits) & (i < Count(chunks) - 1)) DO
+      piece[j] := letters[value MOD radix]; value := value DIV radix; INC(j)
+    END;
+    IF used + j >= LEN(block) THEN block[used] := 0X; text := text + STR(block); used := 0 END;
+    WHILE j > 0 DO DEC(j); block[used] := piece[j]; INC(used) END
+  END;
+  block[used] := 0X
+RETURN text + STR(block)
+END FormatRadix;
+
+(** The number as decimal digits, with - in front if it is negative. *)
+PROCEDURE Format*(x: Integer): STRING;
+RETURN FormatRadix(x, 10)
+END Format;
+
+(** The bytes as a number without a sign, the most significant one first. Empty data is 0. *)
+PROCEDURE FromBytes*(data: BYTES; VAR x: Integer);
+VAR out: Builder; i, k, from, value: INTEGER;
+BEGIN
+  i := LEN(data);
+  WHILE i > 0 DO
+    from := i - 4; IF from < 0 THEN from := 0 END;
+    value := 0; FOR k := from TO i - 1 DO value := value * 256 + data[k] END;
+    Put(out, value); i := from
+  END;
+  Set(x, FALSE, Value(Finish(out), Word))
+END FromBytes;
+
+(** The shortest bytes that `FromBytes` reads back: no zero byte in front, and none at all for 0. InvalidRange for a negative number. *)
+PROCEDURE ToBytes*(x: Integer; VAR data: BYTES): INTEGER;
+VAR words: BYTES; out: Builder; i, status: INTEGER;
+BEGIN
+  IF x.negative THEN status := InvalidRange
+  ELSE
+    words := Convert(x.mag, Word); i := LEN(words);
+    WHILE (i > 0) & (words[i - 1] = 0) DO DEC(i) END;
+    WHILE i > 0 DO DEC(i); PutByte(out, words[i]) END;
+    data := Finish(out); status := Ok
+  END
+RETURN status
+END ToBytes;
+
+(** How many bits |x| has: 0 for 0, 8 for 255 and for -255. For a check of the length: ten decimal digits are about 33 bits. *)
+PROCEDURE BitLength*(x: Integer): INTEGER;
+VAR words: BYTES; bits, top: INTEGER;
+BEGIN
+  words := Convert(x.mag, Word); bits := 0;
+  IF LEN(words) > 0 THEN
+    bits := 32 * (Count(words) - 1); top := Limb(words, Count(words) - 1);
+    WHILE top > 0 DO INC(bits); top := top DIV 2 END
+  END
+RETURN bits
+END BitLength;
+
+(* ---- Number theory ---- *)
+
+(** result := base to the exponent. The power 0 of every number is 1. InvalidRange for a negative exponent.
+
+    The result has up to exponent * BitLength(base) bits. If strangers choose the exponent, check that product first. *)
+PROCEDURE Power*(base: Integer; exponent: INTEGER; VAR result: Integer): INTEGER;
+VAR mag: BYTES; bit, status: INTEGER;
+BEGIN
+  IF exponent < 0 THEN status := InvalidRange
+  ELSE
+    status := Ok; mag := Small(1);
+    FOR bit := 62 TO 0 BY -1 DO
+      IF ~One(mag) THEN mag := MultiplyMag(mag, mag) END;
+      IF ODD(ASR(exponent, bit)) THEN mag := MultiplyMag(mag, base.mag) END
+    END;
+    Set(result, base.negative & ODD(exponent), mag)
+  END
+RETURN status
+END Power;
+
+(** result := base to the exponent, MOD modulus, from 0 to |modulus| - 1. The full power is never made, so the exponent may be as long as
+    you like. DivideByZero, or InvalidRange for a negative exponent.
+
+    Mind the order of exponent and modulus: if you exchange them, the call still returns Ok, but with another number. *)
+PROCEDURE PowerMod*(base, exponent, modulus: Integer; VAR result: Integer): INTEGER;
+VAR factor: Integer; words, mag, skip: BYTES; i, bit, status: INTEGER;
+BEGIN
+  IF LEN(modulus.mag) = 0 THEN status := DivideByZero
+  ELSIF exponent.negative THEN status := InvalidRange
+  ELSE
+    status := Modulo(base, modulus, factor);
+    words := Convert(exponent.mag, Word);
+    DivideMag(Small(1), modulus.mag, skip, mag);       (* 1, or 0 for modulus 1 *)
+    FOR i := Count(words) - 1 TO 0 BY -1 DO
+      FOR bit := 31 TO 0 BY -1 DO
+        DivideMag(MultiplyMag(mag, mag), modulus.mag, skip, mag);
+        IF ODD(ASR(Limb(words, i), bit)) THEN
+          DivideMag(MultiplyMag(mag, factor.mag), modulus.mag, skip, mag)
+        END
+      END
+    END;
+    Set(result, FALSE, mag)
+  END
+RETURN status
+END PowerMod;
+
+(* ---- Euclid's algorithm ---- *)
+
+(* result := a * x + b * y. A result may also be an operand. *)
+PROCEDURE Combine(a, x, b, y: Integer; VAR result: Integer);
+VAR p, q: Integer;
+BEGIN Multiply(a, x, p); Multiply(b, y, q); Add(p, q, result)
+END Combine;
+
+(* (x, y) := (a * x + b * y, c * x + d * y) *)
+PROCEDURE Apply(m: Matrix; VAR x, y: Integer);
+VAR first: Integer;
+BEGIN Combine(m.a, x, m.b, y, first); Combine(m.c, x, m.d, y, y); x := first
+END Apply;
+
+PROCEDURE SetIdentity(VAR m: Matrix);
+VAR new: Matrix;
+BEGIN FromInteger(1, new.a); new.d := new.a; m := new
+END SetIdentity;
+
+(* One division: (x, y) := (y, x MOD y), for x >= 0 and y > 0 *)
+PROCEDURE Step(VAR x, y: Integer; VAR m: Matrix);
+VAR q, minus, one: Integer; rest: BYTES; old: Matrix;
+BEGIN
+  DivideMag(x.mag, y.mag, q.mag, rest); x := y; Set(y, FALSE, rest);
+  Negate(q, minus); FromInteger(1, one); old := m; m.a := old.c; m.b := old.d;
+  Combine(old.a, one, minus, old.c, m.c); Combine(old.b, one, minus, old.d, m.d)
+END Step;
+
+(* The steps for x >= y >= 0 below Base squared, as a matrix of numbers below Base. FALSE if there are none, because y is far smaller. *)
+PROCEDURE ReduceShort(x, y: INTEGER; VAR a, b, c, d: INTEGER): BOOLEAN;
+VAR q, rest, t: INTEGER; any: BOOLEAN;
+BEGIN
+  a := 1; b := 0; c := 0; d := 1; any := FALSE;
+  WHILE y >= Base DO
+    q := x DIV y; rest := x - q * y;
+    IF rest >= Base THEN x := y; y := rest; t := a - q * c; a := c; c := t; t := b - q * d; b := d; d := t; any := TRUE
+    ELSE y := 0 END
+  END
+RETURN any
+END ReduceShort;
+
+(* (row, other) := (a * row + b * other, c * row + d * other) for count limbs. first and second are the carries, in and out. *)
+PROCEDURE ApplyLimbs(VAR row, other: Limbs; count, a, b, c, d: INTEGER; VAR first, second: INTEGER);
+VAR i, x, y, one, two: INTEGER;
+BEGIN
+  one := first; two := second;
+  FOR i := 0 TO count - 1 DO
+    x := row[i]; y := other[i];
+    one := one + a * x + b * y; two := two + c * x + d * y;
+    x := one DIV Base; y := two DIV Base;
+    row[i] := one - x * Base; other[i] := two - y * Base; one := x; two := y
+  END;
+  first := one; second := two
+END ApplyLimbs;
+
+(* The same for signed numbers of count limbs: the top limb is 0 or -1. *)
+PROCEDURE ApplyShort(VAR row, other: Limbs; count, a, b, c, d: INTEGER);
+VAR x, y, first, second: INTEGER;
+BEGIN
+  first := 0; second := 0; ApplyLimbs(row, other, count - 1, a, b, c, d, first, second);
+  x := row[count - 1]; y := other[count - 1]; row[count - 1] := first + a * x + b * y; other[count - 1] := second + c * x + d * y
+END ApplyShort;
+
+(* A signed number of this form changes its sign. *)
+PROCEDURE Turn(VAR row: Limbs; count: INTEGER);
+VAR i, carry: INTEGER;
+BEGIN
+  carry := 0;
+  FOR i := 0 TO count - 2 DO carry := carry - row[i]; row[i] := carry MOD Base; carry := carry DIV Base END;   (* LIMITS.md#highest-limbs *)
+  row[count - 1] := carry - row[count - 1]
+END Turn;
+
+PROCEDURE Signed(VAR row: Limbs; count: INTEGER; VAR x: Integer);
+VAR negative: BOOLEAN;
+BEGIN negative := row[count - 1] < 0; IF negative THEN Turn(row, count) END; Set(x, negative, Pack(row, count - 1))
+END Signed;
+
+(* The steps of Euclid that the three upper limbs of x and y decide, as a matrix. FALSE if they decide none. *)
+PROCEDURE Decide(top, middle, low, second, third, last: INTEGER; VAR a, b, c, d: INTEGER): BOOLEAN;
+VAR scale: INTEGER; any: BOOLEAN;
+BEGIN
+  scale := top; IF second > top THEN scale := second END; scale := Base DIV (scale + 1);
+  top := (top * Base + middle) * scale + low * scale DIV Base; second := (second * Base + third) * scale + last * scale DIV Base;
+  IF top >= second THEN any := ReduceShort(top, second, a, b, c, d) ELSE any := ReduceShort(second, top, b, a, d, c) END
+RETURN any
+END Decide;
+
+(* Lehmer's method, for x >= y > 0 of at most Window limbs: the two upper limbs decide the next steps, and these go to the whole numbers
+   together. Until y has only least limbs, or is so much smaller than x that Step has to go on. M is set only if it is wanted. *)
+PROCEDURE ReduceWindow(VAR x, y: Integer; least: INTEGER; wanted: BOOLEAN; VAR m: Matrix);
+VAR p, q, ma, mb, mc, md: Limbs; n, count, a, b, c, d: INTEGER; going: BOOLEAN; swap: Integer;
+BEGIN
+  n := Count(x.mag); count := n - least + 3; Load(p, x.mag); Load(q, y.mag); IF wanted THEN ma[0] := 1; md[0] := 1 END;
+  REPEAT
+    IF n > 2 THEN going := Decide(p[n - 1], p[n - 2], p[n - 3], q[n - 1], q[n - 2], q[n - 3], a, b, c, d)
+    ELSIF n = 2 THEN going := Decide(p[1], p[0], 0, q[1], q[0], 0, a, b, c, d)
+    ELSE going := Decide(p[0], 0, 0, q[0], 0, 0, a, b, c, d) END;
+    IF going THEN
+      ApplyShort(p, q, n + 1, a, b, c, d); IF wanted THEN ApplyShort(ma, mc, count, a, b, c, d); ApplyShort(mb, md, count, a, b, c, d) END;
+      (* The two upper limbs are too small by less than 1 + scale / Base. With c * x + d * y the new y and x' the new x, |d| * x' <= x < Base^2,
+         so the new x is never negative, and the new y only when both are just above Base and the top limb is small. *)
+      ASSERT(p[n] >= 0);
+      IF q[n] < 0 THEN Turn(q, n + 1); IF wanted THEN Turn(mc, count); Turn(md, count) END END;
+      WHILE (n > 1) & (p[n - 1] = 0) & (q[n - 1] = 0) DO DEC(n) END
+    END
+  UNTIL ~going OR (n <= least + 1) & (n > 1) & (((p[n - 1] = 0) OR (q[n - 1] = 0)) OR (n <= least)) OR ~wanted & (n <= 2);   (* LIMITS.md#highest-limbs *)
+  x.mag := Pack(p, n); y.mag := Pack(q, n);
+  IF wanted THEN Signed(ma, count, m.a); Signed(mb, count, m.b); Signed(mc, count, m.c); Signed(md, count, m.d) END;
+  IF CompareMag(x.mag, y.mag) < 0 THEN
+    swap := x; x := y; y := swap; swap := m.a; m.a := m.c; m.c := swap; swap := m.b; m.b := m.d; m.d := swap
+  END
+END ReduceWindow;
+
+(* A chain of blocks with the limbs of x and y, for x >= y. high is the uppermost. *)
+PROCEDURE Chain(x, y: BYTES; VAR low, high: Block);
+VAR new: Block; first, i: INTEGER;
+BEGIN
+  low := NIL; high := NIL; first := 0;
+  WHILE first < Count(x) DO
+    NEW(new); ASSERT(new # NIL); new.up := NIL; new.down := high;
+    IF high = NIL THEN low := new ELSE high.up := new END; high := new;
+    FOR i := 0 TO Window - 1 DO new.p[i] := Limb(x, first + i); new.q[i] := Limb(y, first + i) END;
+    INC(first, Window)
+  END
+END Chain;
+
+(* The numbers of a chain, which is given back. *)
+PROCEDURE Unchain(VAR low: Block; VAR x, y: BYTES);
+VAR p, q: Builder; next: Block; i: INTEGER;
+BEGIN
+  WHILE low # NIL DO
+    FOR i := 0 TO Window - 1 DO Put(p, low.p[i]); Put(q, low.q[i]) END;
+    next := low.up; FREE(low); low := next
+  END;
+  x := Finish(p); y := Finish(q)
+END Unchain;
+
+(* As ApplyShort for the lower n limbs of a chain with x >= 0 and y >= 0. The new y may be negative: then it changes its sign. *)
+PROCEDURE ApplyLong(low: Block; n, a, b, c, d: INTEGER);
+VAR block: Block; first, second, count, i, left: INTEGER;
+BEGIN
+  block := low; left := n; first := 0; second := 0;
+  WHILE left > 0 DO
+    count := left; IF count > Window THEN count := Window END;
+    ApplyLimbs(block.p, block.q, count, a, b, c, d, first, second);
+    DEC(left, count); block := block.up
+  END;
+  ASSERT(first = 0);
+  IF second < 0 THEN
+    block := low; left := n; second := 0;
+    WHILE left > 0 DO
+      count := left; IF count > Window THEN count := Window END;
+      FOR i := 0 TO count - 1 DO second := second - block.q[i]; block.q[i] := second MOD Base; second := second DIV Base END;
+      DEC(left, count); block := block.up
+    END
+  END
+END ApplyLong;
+
+(* As ReduceWindow without a matrix, for x >= y > 0 of more than Window limbs, until they have only so many. Reduce does the same in fewer
+   steps, but each copies its numbers: it takes three to five times as long from 300 to 6,400 limbs. *)
+PROCEDURE ReduceLong(VAR x, y: Integer);
+VAR low, high: Block; n, i, k, a, b, c, d: INTEGER; going: BOOLEAN; swap: BYTES; p, q: ARRAY 3 OF INTEGER; block: Block;   (* LIMITS.md#highest-limbs *)
+BEGIN
+  n := Count(x.mag); Chain(x.mag, y.mag, low, high); i := (n - 1) MOD Window;
+  REPEAT
+    block := high; a := i;
+    FOR k := 0 TO 2 DO   (* LIMITS.md#highest-limbs *)
+      p[k] := block.p[a]; q[k] := block.q[a];
+      IF a > 0 THEN DEC(a) ELSE a := Window - 1; block := block.down END
+    END;
+    going := Decide(p[0], p[1], p[2], q[0], q[1], q[2], a, b, c, d);
+    IF going THEN
+      ApplyLong(low, n, a, b, c, d);
+      WHILE (n > Window) & (high.p[i] = 0) & (high.q[i] = 0) DO
+        DEC(n); IF i > 0 THEN DEC(i) ELSE i := Window - 1; high := high.down END
+      END
+    END
+  UNTIL ~going OR (n <= Window);
+  Unchain(low, x.mag, y.mag);
+  IF CompareMag(x.mag, y.mag) < 0 THEN swap := x.mag; x.mag := y.mag; y.mag := swap END
+END ReduceLong;
+
+(* Take x >= y > 0 through Euclid's algorithm until y has about half the limbs that x had, with work like that of a few products. The
+   quotients depend almost only on the upper limbs, so take the steps with these alone and apply them together, as the matrix m. Some
+   of the last steps may then be wrong. That does no harm: m has the determinant 1 or -1, whatever the steps are, so no common divisor
+   is lost or added, and only the signs and the order of x and y have to be put right. *)
+PROCEDURE Reduce(VAR x, y: Integer; VAR m: Matrix);
+VAR next: Matrix; half, low: INTEGER;
+
+  PROCEDURE Upper(from: INTEGER);
+  VAR u, v: Integer; t: Matrix;
+  BEGIN
+    u.mag := Part(x.mag, from, Count(x.mag)); v.mag := Part(y.mag, from, Count(x.mag)); SetIdentity(next);
+    IF LEN(v.mag) > 0 THEN Reduce(u, v, next) END;
+    Apply(next, x, y);
+    IF x.negative THEN Negate(x, x); Negate(next.a, next.a); Negate(next.b, next.b) END;
+    IF y.negative THEN Negate(y, y); Negate(next.c, next.c); Negate(next.d, next.d) END;
+    IF CompareMag(x.mag, y.mag) < 0 THEN u := x; x := y; y := u; t := next; next.a := t.c; next.b := t.d; next.c := t.a; next.d := t.b END
+  END Upper;
+
+BEGIN
+  half := Count(x.mag) DIV 2;
+  IF Count(x.mag) <= Window THEN ReduceWindow(x, y, half, TRUE, m)
+  ELSE
+    Upper(half); m := next;
+    IF Count(y.mag) > half THEN Step(x, y, m) END;
+    IF Count(y.mag) > half THEN
+      low := 2 * half - Count(x.mag); IF low < 1 THEN low := 1 END;
+      Upper(low); Apply(next, m.a, m.c); Apply(next, m.b, m.d)
+    END
+  END
+END Reduce;
+
+(* Until y is 0; x is then the greatest common divisor. The same steps for s and t if they are wanted. *)
+PROCEDURE Euclid(VAR x, y, s, t: Integer; wanted: BOOLEAN);
+VAR m: Matrix; a, b, rest: INTEGER;
+BEGIN
+  WHILE (LEN(y.mag) > 0) & (wanted OR (Count(x.mag) > 2) OR (Count(y.mag) > 2)) DO   (* LIMITS.md#highest-limbs *)
+    SetIdentity(m);
+    IF (2 * Count(y.mag) > Count(x.mag)) & (CompareMag(x.mag, y.mag) >= 0) THEN
+      IF wanted THEN Reduce(x, y, m)
+      ELSIF Count(x.mag) > Window THEN ReduceLong(x, y)
+      ELSE ReduceWindow(x, y, 0, FALSE, m) END
+    END;
+    IF (LEN(y.mag) > 0) & (wanted OR (Count(x.mag) > 2) OR (Count(y.mag) > 2)) THEN Step(x, y, m) END;   (* LIMITS.md#highest-limbs *)
+    IF wanted THEN Apply(m, s, t) END
+  END;
+  IF LEN(y.mag) > 0 THEN
+    a := Limb(x.mag, 1) * Base + Limb(x.mag, 0); b := Limb(y.mag, 1) * Base + Limb(y.mag, 0);
+    WHILE b > 0 DO rest := a MOD b; a := b; b := rest END;
+    FromInteger(a, x); FromInteger(0, y)
+  END
+END Euclid;
+
+(** The greatest common divisor, never negative. That of 0 and 0 is 0. *)
+PROCEDURE GCD*(a, b: Integer; VAR result: Integer);
+VAR x, y, skip: Integer;
+BEGIN Abs(a, x); Abs(b, y); Euclid(x, y, skip, skip, FALSE); result := x
+END GCD;
+
+(** The number x from 0 to |modulus| - 1 for which a * x MOD modulus is 1. NoInverse if there is none, that is if a and the modulus have
+    a common divisor above 1. For modulus 1 it is 0, the only number there is. DivideByZero. *)
+PROCEDURE ModularInverse*(a, modulus: Integer; VAR result: Integer): INTEGER;
+VAR r, next, s, sNext: Integer; status: INTEGER;
+BEGIN
+  status := Modulo(a, modulus, next);
+  IF status = Ok THEN                          (* s * a = r and sNext * a = next, MOD modulus *)
+    Abs(modulus, r); FromInteger(1, sNext); Euclid(r, next, s, sNext, TRUE);
+    IF One(r.mag) THEN status := Modulo(s, modulus, result) ELSE status := NoInverse END
+  END
+RETURN status
+END ModularInverse;
+
+PROCEDURE Root(a: BYTES): BYTES;
+VAR x, next, rest, none: BYTES; out: Builder; i, zeros, limb: INTEGER;
+BEGIN
+  IF LEN(a) > 0 THEN
+    (* Newton's method falls to the root from any start above it. A long number has the root of its upper half to start from, which gives
+       half of the digits. A short one starts at a power of ten, 1 with half as many zeros as it has digits. *)
+    IF Count(a) >= SplitRoot THEN
+      zeros := Count(a) DIV 4; next := Joined(none, zeros, AddMag(Root(Part(a, 2 * zeros, Count(a))), Small(1)))
+    ELSE
+      zeros := (Digits(a) + 1) DIV 2; limb := 1;
+      FOR i := 1 TO zeros DIV LimbDigits DO Put(out, 0) END;
+      FOR i := 1 TO zeros MOD LimbDigits DO limb := limb * 10 END;
+      Put(out, limb); next := Finish(out)
+    END;
+    REPEAT
+      x := next; DivideMag(a, x, next, rest);
+      next := DivideSmall(AddMag(x, next), 2, i)
+    UNTIL CompareMag(next, x) >= 0
+  END
+RETURN x
+END Root;
+
+(** The square root, rounded down. InvalidRange for a negative number. *)
+PROCEDURE Sqrt*(a: Integer; VAR root: Integer): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF a.negative THEN status := InvalidRange ELSE status := Ok; Set(root, FALSE, Root(a.mag)) END
+RETURN status
+END Sqrt;
+END BigNum.

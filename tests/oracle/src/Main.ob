@@ -1,0 +1,344 @@
+MODULE Main;
+(* Write one of the four generated test programs of BigNum to standard output:
+     oracle NAME [SEED]     NAME is arithmetic, division, theory or long
+   The results in them come from Whole, a second implementation that shares nothing with
+   BigNum. The stored programs use the default seed, and their results were first computed
+   with Python's integers: this program gives the same files. *)
+IMPORT W := Whole, T := Twister, O := Output, H := Helpers, P := Process, Text, IO, C := IO.Console;
+
+CONST
+  DefaultSeed = 20261226; B = W.Base;
+  High = 0; Fix1 = 1; Fix2 = 2; Back = 3;                (* rare steps of long division *)
+  Page = 288;                                   (* limbs in a page of BigNum's storage *)
+
+TYPE Steps = ARRAY 4 OF BOOLEAN;
+
+VAR rnd: T.State; seed: INTEGER; edge: ARRAY 10 OF INTEGER;
+
+(* ---- numbers to test with ---- *)
+
+(* TRUE as often as the percentage says. *)
+PROCEDURE Chance(limit: REAL): BOOLEAN;
+BEGIN RETURN T.Fraction(rnd) < limit
+END Chance;
+
+(* A number of exactly this many limbs, often with limbs at the edges of their range. *)
+PROCEDURE Magnitude(limbs: INTEGER; VAR x: W.Number);
+VAR i, limb: INTEGER; edgy, chosen: BOOLEAN;
+BEGIN
+  edgy := Chance(0.6); x.negative := FALSE;
+  FOR i := limbs - 1 TO 0 BY -1 DO
+    chosen := FALSE; IF edgy THEN chosen := Chance(0.8) END;
+    IF chosen THEN limb := edge[T.Range(rnd, 0, 10)] ELSE limb := T.Range(rnd, 0, B) END;
+    IF (i = limbs - 1) & (limb = 0) THEN limb := T.Range(rnd, 1, B) END;
+    x.limb[i] := limb
+  END;
+  x.count := limbs
+END Magnitude;
+
+PROCEDURE Signed(limbs: INTEGER; VAR x: W.Number);
+VAR negative: BOOLEAN;
+BEGIN
+  negative := T.Range(rnd, 0, 2) = 1; Magnitude(limbs, x);
+  x.negative := negative & (x.count > 0)
+END Signed;
+
+(* Any number below the limit, which has more than 32 bits. *)
+PROCEDURE Below(limit: W.Number; VAR x: W.Number);
+VAR word: ARRAY 400 OF INTEGER; bits, words, i: INTEGER; low: W.Number;
+BEGIN
+  bits := W.BitLength(limit); words := (bits + 31) DIV 32;
+  REPEAT
+    FOR i := 0 TO words - 2 DO word[i] := T.Bits(rnd, 32) END;
+    word[words - 1] := T.Bits(rnd, bits - 32 * (words - 1));
+    W.Set(x, 0);
+    FOR i := words - 1 TO 0 BY -1 DO W.Times(x, T.Word, x); W.Set(low, word[i]); W.Add(x, low, x) END
+  UNTIL W.Compare(x, limit) < 0
+END Below;
+
+PROCEDURE AddSmall(VAR x: W.Number; value: INTEGER);
+VAR y: W.Number;
+BEGIN W.Set(y, value); W.Add(x, y, x)
+END AddSmall;
+
+(* ---- arithmetic: every operator ---- *)
+
+PROCEDURE Check(a, b: W.Number; remark: STRING);
+VAR x, q, r: W.Number;
+BEGIN
+  IF O.wanted THEN
+    O.Call("Check", remark); O.Number(a); O.Number(b);
+    W.Add(a, b, x); O.Number(x); W.Subtract(a, b, x); O.Number(x); W.Multiply(a, b, x); O.Number(x);
+    IF b.count > 0 THEN W.Divide(a, b, q, r) END;
+    O.Number(q); O.Number(r); O.Plain(W.Compare(a, b)); O.Close
+  END
+END Check;
+
+PROCEDURE CheckSizes(m, n: INTEGER);
+VAR a, b: W.Number;
+BEGIN Signed(m, a); Signed(n, b); Check(a, b, "")
+END CheckSizes;
+
+PROCEDURE CheckSmall(a, b: INTEGER);
+VAR x, y: W.Number;
+BEGIN W.Set(x, a); W.Set(y, b); Check(x, y, "")
+END CheckSmall;
+
+PROCEDURE Arithmetic;
+VAR a, b, c: W.Number; at: ARRAY 10 OF W.Number; i, j, k, m, n: INTEGER;
+BEGIN
+  O.Begin("arithmetic", seed, H.Read); O.Line(""); O.Line(H.Arithmetic);
+  CheckSmall(7, 3); CheckSmall(7, -3); CheckSmall(-7, 3); CheckSmall(-7, -3);
+  W.Power(10, 40, a); AddSmall(a, 17); W.Power(10, 20, b); Check(a, b, "");
+  W.Set(at[1], 1); W.Set(at[2], 7); W.Set(at[3], B - 1); W.Set(at[4], B); W.Set(at[5], B + 1);
+  W.Set(at[6], B * B - 1); W.Set(at[7], B * B); W.Power(2, 63, at[9]); at[8] := at[9]; AddSmall(at[8], -1);
+  FOR i := 0 TO 9 DO
+    FOR j := 0 TO 9 DO
+      FOR k := 0 TO 3 DO
+        IF Chance(0.4) THEN
+          a := at[i]; b := at[j];
+          a.negative := ODD(k) & (a.count > 0); b.negative := (k >= 2) & (b.count > 0); Check(a, b, "")
+        END
+      END
+    END
+  END;
+  FOR i := 1 TO 220 DO
+    m := T.Range(rnd, 0, 9); n := T.Range(rnd, 0, 9); Signed(m, a); Signed(n, b);
+    IF Chance(0.15) THEN b := a; AddSmall(b, T.Range(rnd, 0, 3) - 1)     (* nearly equal: long borrows *)
+    ELSIF Chance(0.15) & (b.count > 0) THEN                              (* nearly exact division *)
+      Signed(m, c); W.Multiply(b, c, a); AddSmall(a, T.Range(rnd, 0, 3) - 1)
+    END;
+    Check(a, b, "")
+  END;
+  CheckSizes(63, 1); CheckSizes(64, 64); CheckSizes(65, 33); CheckSizes(130, 64); CheckSizes(129, 65);
+  O.End
+END Arithmetic;
+
+(* ---- division: cases chosen because long division needs its rare steps for them ---- *)
+
+(* Knuth's algorithm D on limbs (The Art of Computer Programming, volume 2, 4.3.1), to see
+   which rare steps a division needs. Fix1, Fix2: the estimate was lowered once, twice.
+   High: the estimate was Base or more. Back: it was still one too large, and the divisor
+   had to be added back. *)
+PROCEDURE RareSteps(a, d: W.Number; VAR seen: Steps);
+VAR u, v, part, times: W.Number; i, n, top, second, guess, rest, fixes, scale: INTEGER; none: Steps;
+
+  PROCEDURE Limb(i: INTEGER): INTEGER;
+  VAR x: INTEGER;
+  BEGIN x := 0; IF i < part.count THEN x := part.limb[i] END
+  RETURN x
+  END Limb;
+
+BEGIN
+  seen := none; n := d.count; scale := B DIV (d.limb[n - 1] + 1);
+  W.Times(a, scale, u); W.Times(d, scale, v); ASSERT(v.count = n);
+  top := v.limb[n - 1]; second := v.limb[n - 2];
+  FOR i := u.count - 1 TO 0 BY -1 DO
+    W.Push(part, u.limb[i]);
+    guess := Limb(n) * B + Limb(n - 1); rest := guess MOD top; guess := guess DIV top; fixes := 0;
+    IF guess >= B THEN seen[High] := TRUE END;
+    WHILE (rest < B) & ((guess >= B) OR (guess * second > rest * B + Limb(n - 2))) DO
+      DEC(guess); INC(rest, top); INC(fixes)
+    END;
+    ASSERT(fixes <= 2); IF fixes > 0 THEN seen[Fix1 + fixes - 1] := TRUE END;
+    W.Times(v, guess, times);
+    IF W.Compare(times, part) > 0 THEN DEC(guess); seen[Back] := TRUE; W.Times(v, guess, times) END;
+    W.Subtract(part, times, part); ASSERT(~part.negative & (W.Compare(part, v) < 0))
+  END;
+  W.Divide(a, d, u, v); W.Times(v, scale, v); ASSERT(W.Compare(v, part) = 0)
+END RareSteps;
+
+PROCEDURE Remark(seen: Steps): STRING;
+VAR s: STRING;
+BEGIN
+  s := "(* ";
+  IF seen[Back] THEN s := s + "back " END; IF seen[Fix1] THEN s := s + "fix1 " END;
+  IF seen[Fix2] THEN s := s + "fix2 " END; IF seen[High] THEN s := s + "high " END
+RETURN s + "*) "
+END Remark;
+
+PROCEDURE Division;
+VAR a, d, q, r: W.Number; seen: Steps; found, wanted: ARRAY 4 OF INTEGER; n, k: INTEGER; new, done: BOOLEAN;
+BEGIN
+  O.Begin("division", seed, H.Read); O.Line(""); O.Line(H.Division);
+  wanted[High] := 25; wanted[Fix1] := 25; wanted[Fix2] := 25; wanted[Back] := 40;
+  REPEAT
+    n := T.Range(rnd, 2, 6); Magnitude(n, d);
+    IF Chance(0.5) THEN Magnitude(n + T.Range(rnd, 0, 5), a)
+    ELSE Magnitude(T.Range(rnd, 1, 4), a); W.Multiply(d, a, a); AddSmall(a, -T.Range(rnd, 1, 4))   (* just below a multiple *)
+    END;
+    IF W.Compare(a, d) >= 0 THEN
+      RareSteps(a, d, seen); new := FALSE;
+      FOR k := 0 TO 3 DO IF seen[k] & (found[k] < wanted[k]) THEN new := TRUE END END;
+      IF new THEN
+        FOR k := 0 TO 3 DO IF seen[k] THEN INC(found[k]) END END;
+        W.Divide(a, d, q, r);
+        O.Call("Check", Remark(seen)); O.Number(a); O.Number(d); O.Number(q); O.Number(r); O.Close
+      END
+    END;
+    done := TRUE; FOR k := 0 TO 3 DO IF found[k] < wanted[k] THEN done := FALSE END END
+  UNTIL done;
+  O.End
+END Division;
+
+(* ---- theory: radix text, bytes, powers, roots, divisors ---- *)
+
+(* The digits by repeated division, without leading zeros. *)
+PROCEDURE Digits(n: W.Number; radix: INTEGER): STRING;
+VAR x: W.Number; digit: INTEGER; s: STRING;
+BEGIN
+  x := n; s := "";
+  WHILE x.count > 0 DO
+    W.DivideSmall(x, radix, digit);
+    IF digit < 10 THEN INC(digit, ORD("0")) ELSE INC(digit, ORD("a") - 10) END;
+    s := STR(CHR(digit)) + s
+  END
+RETURN s
+END Digits;
+
+PROCEDURE Radix(n: W.Number; radix: INTEGER);
+VAR s: STRING;
+BEGIN
+  s := Digits(n, radix); IF LEN(s) = 0 THEN s := "0" ELSIF n.negative THEN s := "-" + s END;
+  O.Call("Radix", ""); O.Number(n); O.Plain(radix); O.Quoted(s); O.Close
+END Radix;
+
+PROCEDURE Raw(n: W.Number);
+VAR hex: STRING;
+BEGIN
+  hex := Digits(n, 16); IF ODD(LEN(hex)) THEN hex := "0" + hex END;
+  O.Call("Raw", ""); O.Number(n); O.Quoted(hex); O.Plain(W.BitLength(n)); O.Close
+END Raw;
+
+PROCEDURE RawPower(exponent, more: INTEGER);
+VAR n: W.Number;
+BEGIN W.Power(2, exponent, n); AddSmall(n, more); Raw(n)
+END RawPower;
+
+PROCEDURE Powers(base: W.Number);
+VAR x: W.Number; i, k, exponent: INTEGER;
+BEGIN
+  FOR i := 0 TO 4 DO
+    exponent := i; IF i = 4 THEN exponent := T.Range(rnd, 4, 40) END;
+    W.Set(x, 1); FOR k := 1 TO exponent DO W.Multiply(x, base, x) END;
+    O.Call("Power", ""); O.Number(base); O.Plain(exponent); O.Number(x); O.Close
+  END
+END Powers;
+
+PROCEDURE SmallPowers(base: INTEGER);
+VAR x: W.Number;
+BEGIN W.Set(x, base); Powers(x)
+END SmallPowers;
+
+PROCEDURE PowerMod(base, exponent, modulus: W.Number);
+VAR x: W.Number;
+BEGIN
+  W.PowerMod(base, exponent, modulus, x);
+  O.Call("PowerMod", ""); O.Number(base); O.Number(exponent); O.Number(modulus); O.Number(x); O.Close
+END PowerMod;
+
+PROCEDURE Inverse(a, modulus: W.Number);
+VAR x: W.Number;
+BEGIN
+  O.Call("Inverse", ""); O.Number(a); O.Number(modulus); W.GCD(a, modulus, x);
+  IF (x.count = 1) & (x.limb[0] = 1) THEN W.Inverse(a, modulus, x); O.Number(x) ELSE O.Quoted("") END;
+  O.Close
+END Inverse;
+
+PROCEDURE SmallInverse(a, modulus: INTEGER);
+VAR x, y: W.Number;
+BEGIN W.Set(x, a); W.Set(y, modulus); Inverse(x, y)
+END SmallInverse;
+
+PROCEDURE Sqrt(n: W.Number);
+VAR root: W.Number;
+BEGIN W.Root(n, root); O.Call("Sqrt", ""); O.Number(n); O.Number(root); O.Close
+END Sqrt;
+
+PROCEDURE Theory;
+VAR a, b, c, m, x: W.Number; many: ARRAY 40 OF W.Number; i, radix: INTEGER;
+BEGIN
+  O.Begin("theory", seed, H.Read); O.Line(""); O.Line(H.Theory);
+  FOR radix := 2 TO 36 DO
+    Signed(T.Range(rnd, 1, 3), a); Signed(T.Range(rnd, 3, 7), b); W.Power(radix, T.Range(rnd, 1, 40), c);
+    W.Set(x, 0); Radix(x, radix); Radix(a, radix); Radix(b, radix); Radix(c, radix)
+  END;
+  FOR i := 0 TO 39 DO Magnitude(T.Range(rnd, 1, 9), many[i]) END;
+  W.Set(x, 0); Raw(x); RawPower(0, 0); RawPower(8, -1); RawPower(8, 0); RawPower(16, -1);
+  RawPower(32, -1); RawPower(32, 0); RawPower(64, -1); RawPower(64, 0); RawPower(2048, -1);
+  FOR i := 0 TO 39 DO Raw(many[i]) END;
+  Signed(3, a);
+  SmallPowers(0); SmallPowers(1); SmallPowers(-1); SmallPowers(2); SmallPowers(-3); SmallPowers(10);
+  SmallPowers(B); SmallPowers(-B - 1); Powers(a);
+  FOR i := 1 TO 60 DO
+    Magnitude(T.Range(rnd, 1, 6), m); m.negative := T.Range(rnd, 0, 3) = 2;
+    Signed(T.Range(rnd, 0, 7), a); Signed(T.Range(rnd, 0, 4), b); b.negative := FALSE; PowerMod(a, b, m)
+  END;
+  W.Power(2, 521, m); AddSmall(m, -1); b := m; AddSmall(b, -1); W.Set(a, 3); PowerMod(a, b, m);    (* a prime *)
+  W.Set(a, 5); W.Set(b, 0); W.Set(m, 1); PowerMod(a, b, m);
+  FOR i := 1 TO 60 DO
+    Magnitude(T.Range(rnd, 1, 4), m);
+    Signed(T.Range(rnd, 0, 5), a); W.Multiply(m, a, a); Signed(T.Range(rnd, 0, 5), b); W.Multiply(m, b, b);
+    W.GCD(a, b, x); O.Call("GCD", ""); O.Number(a); O.Number(b); O.Number(x); O.Close
+  END;
+  FOR i := 1 TO 80 DO
+    Signed(T.Range(rnd, 1, 6), a); Signed(T.Range(rnd, 1, 6), m);
+    IF Chance(0.2) THEN W.Times(a, 6, a); W.Times(m, 6, m) END;
+    Inverse(a, m)
+  END;
+  SmallInverse(0, 1); SmallInverse(0, 5); SmallInverse(-1, -7);
+  FOR i := 0 TO 20 DO W.Set(a, i); IF i > 17 THEN W.Set(a, i + 81) END; Sqrt(a) END;
+  FOR i := 1 TO 50 DO
+    Magnitude(T.Range(rnd, 1, 7), a); W.Multiply(a, a, a); b := a; AddSmall(b, -1); Magnitude(T.Range(rnd, 1, 9), c);
+    Sqrt(b); Sqrt(a); Sqrt(c)
+  END;
+  O.End
+END Theory;
+
+(* ---- long: both sides of every place where limbs leave the fixed arrays ---- *)
+
+PROCEDURE Long;
+VAR a, d, page, x, y: W.Number; seen: Steps; found: ARRAY 4 OF INTEGER; k: INTEGER; new: BOOLEAN;
+BEGIN
+  O.Begin("long", seed, H.Read); O.Line(""); O.Line(H.Arithmetic);
+  CheckSizes(Page - 1, Page - 1); CheckSizes(Page, Page); CheckSizes(Page + 1, Page); CheckSizes(Page, Page + 1);
+  CheckSizes(Page + 1, Page + 1); CheckSizes(2 * Page + 1, 2); CheckSizes(2 * Page + 1, Page);
+  (* The scaled dividend has one limb more, so try totals of Page - 2 to Page + 1 with a short divisor too. *)
+  CheckSizes(Page - 2, 5); CheckSizes(Page - 1, 5); CheckSizes(Page, 5); CheckSizes(Page + 1, 5);
+  CheckSizes(2 * Page - 1, 5); CheckSizes(2 * Page, Page - 1); CheckSizes(3 * Page + 2, Page + 3);
+  W.Power(B, Page, page);
+  REPEAT
+    Magnitude(3, d); W.Multiply(d, page, d); Below(page, x);
+    IF T.Range(rnd, 0, 2) = 0 THEN x := page; AddSmall(x, -1) END; W.Add(d, x, d);
+    IF Chance(0.5) THEN Magnitude(2, a); W.Multiply(d, a, a); AddSmall(a, -1)
+    ELSE Magnitude(5, a); W.Multiply(a, page, a); Below(page, y); W.Add(a, y, a)
+    END;
+    IF W.Compare(a, d) >= 0 THEN
+      RareSteps(a, d, seen); new := FALSE;
+      FOR k := 0 TO 3 DO IF (k # Fix1) & seen[k] & (found[k] < 2) THEN new := TRUE END END;
+      IF new THEN FOR k := 0 TO 3 DO IF seen[k] THEN INC(found[k]) END END; Check(a, d, Remark(seen)) END
+    END
+  UNTIL (found[High] >= 2) & (found[Fix2] >= 2) & (found[Back] >= 2);
+  O.End
+END Long;
+
+PROCEDURE Write(name: STRING);
+BEGIN
+  O.Ask(name);
+  edge[1] := 1; edge[2] := 2; edge[3] := 9; edge[4] := 10; edge[5] := B DIV 2 - 1; edge[6] := B DIV 2;
+  edge[7] := B DIV 2 + 1; edge[8] := B - 2; edge[9] := B - 1;
+  T.Seed(rnd, seed);
+  Arithmetic;
+  IF name # "arithmetic" THEN Division; IF name # "division" THEN Theory; IF name # "theory" THEN Long END END END
+END Write;
+
+PROCEDURE main(): INTEGER;
+VAR name, text: STRING; at, status: INTEGER; known: BOOLEAN;
+BEGIN
+  known := (P.Argument(0, name) = P.Ok) & ((name = "arithmetic") OR (name = "division") OR (name = "theory") OR (name = "long")); seed := DefaultSeed;
+  IF known & (P.ArgumentCount() > 1) THEN known := (P.ArgumentCount() = 2) & (P.Argument(1, text) = P.Ok) & (Text.ParseInt(text, seed, at) = 0) END;
+  IF known THEN Write(name)
+  ELSE status := 2; ASSERT(C.ErrorLine("Usage: oracle arithmetic|division|theory|long [SEED]") = IO.Ok) END
+RETURN status
+END main;
+END Main.

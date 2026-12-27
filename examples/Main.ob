@@ -1,0 +1,28 @@
+MODULE Main;
+(* Exact arithmetic on numbers far beyond INTEGER. *)
+IMPORT B := BigNum, IO, C := IO.Console;
+
+PROCEDURE Show(label: STRING; n: B.Integer);
+BEGIN ASSERT(C.PrintLine(label + B.Format(n)) = IO.Ok) END Show;
+
+PROCEDURE main(): INTEGER;
+VAR a, b, quotient, remainder: B.Integer; status: INTEGER;
+BEGIN
+  ASSERT(B.Parse("123456789012345678901234567890", a) = B.Ok);
+  B.Multiply(a, a, b);
+  Show("a * a = ", b);
+
+  B.FromInteger(-97, a);
+  ASSERT(B.DivMod(b, a, quotient, remainder) = B.Ok);
+  Show("a * a DIV -97 = ", quotient);
+  Show("a * a MOD -97 = ", remainder);
+
+  ASSERT(B.Power(a, 20, b) = B.Ok);
+  Show("(-97) to the 20th = ", b);
+
+  status := B.Parse("12x", b);
+  ASSERT(C.PrintLine("12x: " + B.Describe(status)) = IO.Ok);
+  Show("still ", b)
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,220 @@
+MODULE Main;
+(* Numbers on both sides of the sizes at which BigNum splits them. Every answer is checked by an identity, and the products in it are made
+   the slow way here, limb by limb in arrays, from the decimal texts. *)
+IMPORT B := BigNum, Text;
+
+CONST
+  Base = 1000000000; Room = 2400;
+  Random = 0; Zeros = 1; Nines = 2; Mixed = 3; Halves = 4;      (* what the limbs of a number are *)
+
+TYPE Slow = RECORD limb: ARRAY Room OF INTEGER; count: INTEGER END;
+
+VAR seed, checks: INTEGER; s, t, u: Slow;
+
+PROCEDURE Next(limit: INTEGER): INTEGER;
+BEGIN seed := seed * 48271 MOD 2147483647
+RETURN seed MOD limit END Next;
+
+(* ---- The slow way ---- *)
+
+PROCEDURE Read(x: B.Integer; VAR s: Slow);     (* of |x| *)
+VAR text: STRING; i, k, first, from, value: INTEGER;
+BEGIN
+  text := B.Format(x); first := 0; IF text[0] = "-" THEN first := 1 END; i := LEN(text); s.count := 0;
+  WHILE i > first DO
+    from := i - 9; IF from < first THEN from := first END; value := 0;
+    FOR k := from TO i - 1 DO value := value * 10 + ORD(text[k]) - 48 END;
+    s.limb[s.count] := value; INC(s.count); i := from
+  END;
+  WHILE (s.count > 0) & (s.limb[s.count - 1] = 0) DO DEC(s.count) END
+END Read;
+
+PROCEDURE Is(s: Slow; x: B.Integer): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN Read(x, u); same := u.count = s.count; FOR i := 0 TO s.count - 1 DO same := same & (u.limb[i] = s.limb[i]) END
+RETURN same END Is;
+
+(* s := s * t + x *)
+PROCEDURE MultiplyAdd(VAR s: Slow; t: Slow; x: B.Integer);
+VAR i, j, carry, value: INTEGER; r: Slow;
+BEGIN
+  Read(x, r);
+  FOR i := 0 TO s.count - 1 DO
+    carry := 0; j := 0;
+    WHILE (j < t.count) OR (carry > 0) DO
+      value := r.limb[i + j] + carry; IF j < t.count THEN value := value + s.limb[i] * t.limb[j] END;
+      r.limb[i + j] := value MOD Base; carry := value DIV Base; INC(j)
+    END
+  END;
+  r.count := Room; WHILE (r.count > 0) & (r.limb[r.count - 1] = 0) DO DEC(r.count) END; s := r
+END MultiplyAdd;
+
+(* |a * b| + x = c *)
+PROCEDURE Holds(a, b, x, c: B.Integer): BOOLEAN;
+BEGIN Read(a, s); Read(b, t); MultiplyAdd(s, t, x)
+RETURN Is(s, c) END Holds;
+
+(* ---- Numbers ---- *)
+
+PROCEDURE Limb(kind, i, count: INTEGER): STRING;
+VAR value: INTEGER;
+BEGIN
+  IF kind = Mixed THEN kind := Next(3) ELSIF kind = Halves THEN IF i >= count DIV 2 THEN kind := Nines ELSE kind := Zeros END END;
+  IF i = 0 THEN IF kind = Nines THEN value := Base - 1 ELSIF kind = Zeros THEN value := Base DIV 10 ELSE value := Base DIV 10 + Next(9 * (Base DIV 10)) END
+  ELSIF kind = Zeros THEN value := 0 ELSIF kind = Nines THEN value := Base - 1 ELSE value := Next(Base) END
+RETURN Text.FromInt(Base + value) END Limb;
+
+(* A number of this many limbs, the top one full *)
+PROCEDURE Make(kind, count: INTEGER; VAR x: B.Integer);
+VAR text, limb, digits: STRING; i: INTEGER;
+BEGIN
+  FOR i := 0 TO count - 1 DO limb := Limb(kind, i, count); ASSERT(Text.Substr(limb, 1, 9, digits)); text := text + digits END;
+  ASSERT(B.Parse("0" + text, x) = B.Ok)
+END Make;
+
+(* ---- Checks ---- *)
+
+PROCEDURE Product(a, b: B.Integer);
+VAR x, zero: B.Integer;
+BEGIN B.Multiply(a, b, x); ASSERT(Holds(a, b, zero, x)); B.Multiply(b, a, zero); ASSERT(B.Equal(x, zero)); INC(checks)
+END Product;
+
+(* n = q * d + r and 0 <= r < d, for positive numbers *)
+PROCEDURE Quotient(n, d: B.Integer);
+VAR q, r: B.Integer;
+BEGIN
+  ASSERT(B.DivMod(n, d, q, r) = B.Ok); ASSERT((B.Sign(r) >= 0) & (B.Compare(r, d) < 0) & (B.Sign(q) >= 0)); ASSERT(Holds(q, d, r, n)); INC(checks)
+END Quotient;
+
+(* The numbers for which a quotient is hardest: q * d - 1, q * d and q * d + d - 1. The first digits of n and d are then alike, and a
+   first guess at a digit or at a half of the quotient is too large. *)
+PROCEDURE Quotients(q, d: B.Integer);
+VAR n, one: B.Integer;
+BEGIN
+  B.FromInteger(1, one); B.Multiply(q, d, n); Quotient(n, d); B.Subtract(n, one, n); Quotient(n, d); B.Add(n, d, n); Quotient(n, d)
+END Quotients;
+
+(* g divides both, and what is left of a and b has no common divisor, because it has an inverse. *)
+PROCEDURE Common(a, b: B.Integer);
+VAR g, p, q, r, x, one: B.Integer; status: INTEGER;
+BEGIN
+  B.GCD(a, b, g); B.FromInteger(1, one); ASSERT(B.Sign(g) > 0);
+  ASSERT(B.DivMod(a, g, p, r) = B.Ok); ASSERT(B.Sign(r) = 0); ASSERT(B.DivMod(b, g, q, r) = B.Ok); ASSERT(B.Sign(r) = 0);
+  status := B.ModularInverse(p, q, x); ASSERT(status = B.Ok);
+  IF ~B.Equal(q, one) THEN
+    B.Multiply(p, x, r); ASSERT(B.DivMod(r, q, p, r) = B.Ok); ASSERT(B.Equal(r, one)); ASSERT((B.Sign(x) > 0) & (B.Compare(x, q) < 0))
+  END;
+  IF ~B.Equal(g, one) THEN ASSERT(B.ModularInverse(a, b, x) = B.NoInverse) END; INC(checks)
+END Common;
+
+(* root^2 <= a < (root + 1)^2 *)
+PROCEDURE SquareRoot(a: B.Integer);
+VAR root, one, two, next, rest: B.Integer;
+BEGIN
+  ASSERT(B.Sqrt(a, root) = B.Ok); B.FromInteger(1, one); B.Add(root, root, two); B.Add(two, one, two);
+  B.Multiply(root, root, next); B.Subtract(a, next, rest); ASSERT((B.Sign(rest) >= 0) & (B.Compare(rest, two) < 0));
+  ASSERT(Holds(root, root, rest, a)); INC(checks)
+END SquareRoot;
+
+(* (a + b)^2 = a^2 + 2 * a * b + b^2 *)
+PROCEDURE Square(a, b: B.Integer);
+VAR x, y, z: B.Integer;
+BEGIN
+  B.Add(a, b, x); B.Multiply(x, x, x); B.Multiply(a, a, y); B.Multiply(b, b, z); B.Add(y, z, y); B.Multiply(a, b, z); B.Add(z, z, z); B.Add(y, z, y);
+  ASSERT(B.Equal(x, y)); INC(checks)
+END Square;
+
+(* Two numbers that differ only in the lowest limb: all others of the difference are zero. And a carry through all limbs. *)
+PROCEDURE Near(a: B.Integer);
+VAR x, y, seven: B.Integer;
+BEGIN
+  B.FromInteger(7, seven); B.Add(a, seven, x); B.Subtract(x, a, y); ASSERT(B.Equal(y, seven)); B.Subtract(a, x, y); B.Negate(seven, seven); ASSERT(B.Equal(y, seven));
+  B.Subtract(a, a, y); ASSERT(B.Sign(y) = 0); INC(checks)
+END Near;
+
+(* Each radix, and bytes, there and back. The digits of the text are added up here for a check that does not need the way back. *)
+PROCEDURE Texts(x: B.Integer);
+VAR y, small, rest: B.Integer; text: STRING; data: BYTES; radix, i, value, code: INTEGER;
+BEGIN
+  FOR radix := 2 TO 36 BY 17 DO
+    text := B.FormatRadix(x, radix); ASSERT(text[0] # "0"); ASSERT(B.ParseRadix(text, radix, y) = B.Ok); ASSERT(B.Equal(x, y));
+    value := 0; FOR i := 0 TO LEN(text) - 1 DO code := ORD(text[i]) - 48; IF code > 9 THEN DEC(code, 39) END; value := (value * radix + code) MOD 999999937 END;
+    B.FromInteger(999999937, small); ASSERT(B.Modulo(x, small, rest) = B.Ok); ASSERT(B.ToInteger(rest, i) = B.Ok); ASSERT(i = value)
+  END;
+  ASSERT(B.ToBytes(x, data) = B.Ok); value := 0; FOR i := 0 TO LEN(data) - 1 DO value := (value * 256 + data[i]) MOD 999999937 END;
+  ASSERT(B.ToInteger(rest, i) = B.Ok); ASSERT(i = value); B.FromBytes(data, y); ASSERT(B.Equal(x, y)); INC(checks)
+END Texts;
+
+PROCEDURE Pair(m, n: INTEGER);
+VAR kind: INTEGER; a, b: B.Integer;
+BEGIN
+  FOR kind := Random TO Halves DO
+    Make(kind, m, a); Make((kind + n) MOD 5, n, b);
+    Product(a, b); Square(a, b); Quotients(a, b); Near(a)
+  END;
+  Make(Random, m, a); Make(Nines, n, b); Product(a, b); Quotients(a, b); Make(Nines, m, a); Quotients(a, b)
+END Pair;
+
+PROCEDURE Shared(m, n, common: INTEGER);
+VAR kind: INTEGER; a, b, g: B.Integer;
+BEGIN
+  FOR kind := Random TO Halves DO
+    Make(kind, m, a); Make((kind + n) MOD 5, n, b); Make(Random, common, g); Common(a, b); B.Multiply(a, g, a); B.Multiply(b, g, b); Common(a, b)
+  END
+END Shared;
+
+(* Two neighbours in the row of Fibonacci: every quotient of Euclid's algorithm is 1, and there are more steps than for any other pair. *)
+PROCEDURE Fibonacci;
+VAR a, b, c, g, x: B.Integer; i: INTEGER;
+BEGIN
+  B.FromInteger(1, a); B.FromInteger(1, b);
+  FOR i := 3 TO 14000 DO
+    B.Add(a, b, c); a := b; b := c;
+    IF (i MOD 1000 = 0) OR (i < 200) THEN B.GCD(a, b, g); ASSERT(B.Format(g) = "1"); ASSERT(B.ModularInverse(a, b, x) = B.Ok); INC(checks) END
+  END;
+  B.GCD(c, a, g); ASSERT(B.Format(g) = "1")
+END Fibonacci;
+
+PROCEDURE Sizes;
+VAR m, n: INTEGER; x: B.Integer;
+BEGIN
+  (* An array holds 288 limbs. A quotient is halved from a divisor of 144 on. *)
+  FOR m := 287 TO 289 DO
+    Pair(m, m); Pair(m, m - 1); Pair(1, m); Pair(2, m); Pair(m, 1); Pair(m, 2); Pair(m, 2 * m + 1); Pair(2 * m + 1, m); Shared(m, m - 1, 1)
+  END;
+  FOR m := 143 TO 145 DO Pair(m, m); Pair(m + 145, m); Pair(2 * m, m); Pair(3 * m + 1, m); Pair(m - 1, m); Shared(m, m, m); Shared(m, m - 1, m + 1) END;
+  FOR m := 576 TO 577 DO Pair(m, m); Pair(m, 290); Shared(m, m - 1, 1) END;
+  FOR m := 573 TO 577 DO Pair(m, 2) END; Pair(700, 130); Pair(700, 200);               (* a number to divide has an array of 576 *)
+  FOR m := 863 TO 865 DO Shared(m, m, 1); Shared(m, 450, 1) END;                                 (* blocks of 288 for a common divisor *)
+  FOR n := 1 TO 5 DO FOR m := 1 TO 5 DO Pair(m, n); Shared(m, n, 1); Shared(m, n, 3) END END;
+  FOR m := 126 TO 129 DO FOR n := Random TO Halves DO Make(n, m, x); Texts(x) END END;                (* a text is split from 128 limbs on, *)
+  FOR m := 136 TO 140 DO FOR n := Random TO Halves DO Make(n, m, x); Texts(x) END END;           (* and from 129 digits of a radix, *)
+  FOR m := 274 TO 278 DO FOR n := Random TO Halves DO Make(n, m, x); Texts(x) END END;           (* then from 257. *)
+  FOR m := 1 TO 40 DO FOR n := Random TO Halves DO Make(n, m, x); SquareRoot(x) END END;
+  FOR m := 286 TO 290 DO FOR n := Random TO Halves DO Make(n, m, x); SquareRoot(x); B.Multiply(x, x, x); SquareRoot(x) END END
+END Sizes;
+
+PROCEDURE Any;                                  (* sizes by chance *)
+VAR i, m, n: INTEGER; x: B.Integer;
+BEGIN
+  FOR i := 1 TO 4 DO m := 1 + Next(700); n := 1 + Next(700); Pair(m, n); Shared(1 + Next(400), 1 + Next(400), 1 + Next(200)); Make(Next(5), m, x); Texts(x) END
+END Any;
+
+(* Numbers made so that a common divisor's steps, taken with the upper limbs alone, give a negative number. Random ones do not get there. *)
+PROCEDURE Crafted(a, b: STRING);
+VAR x, y, ten: B.Integer;
+BEGIN
+  ASSERT(B.Parse(a, x) = B.Ok); ASSERT(B.Parse(b, y) = B.Ok); Common(x, y); Common(y, x);
+  (* The same upper limbs in long numbers, with the end in another block *)
+  B.FromInteger(10, ten); ASSERT(B.Power(ten, 2700, ten) = B.Ok); B.Multiply(x, ten, x); B.Multiply(y, ten, y); Common(x, y); Common(y, x)
+END Crafted;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  seed := 20261227;
+  Crafted("2970000020820000012000000000", "2227500016365000016999999999"); Crafted("2970000020819999994000000000", "2121428586728571429999999999");
+  Crafted("2970000020819999970000000000", "2700000019199999977999999999");
+  Sizes; Any; Fibonacci;
+  ASSERT(checks > 1500)
+RETURN 0 END main;
+END Main.

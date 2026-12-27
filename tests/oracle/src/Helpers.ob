@@ -1,0 +1,100 @@
+MODULE Helpers;
+(* The fixed part of each test program: the procedures that check one case. *)
+
+CONST
+  Read* = """
+PROCEDURE Read(text: STRING; VAR x: B.Integer);
+BEGIN ASSERT(B.Parse(text, x) = B.Ok); ASSERT(B.Format(x) = text)
+END Read;
+"""::raw;
+  Arithmetic* = """
+PROCEDURE Check(at, bt, sum, difference, product, quotient, remainder: STRING; order: INTEGER);
+VAR a, b, x, y, q, r: B.Integer;
+BEGIN
+  Read(at, a); Read(bt, b);
+  B.Add(a, b, x); ASSERT(B.Format(x) = sum);
+  B.Subtract(x, b, y); ASSERT(B.Equal(y, a));
+  B.Subtract(a, b, x); ASSERT(B.Format(x) = difference);
+  B.Multiply(a, b, x); ASSERT(B.Format(x) = product);
+  B.Multiply(b, a, y); ASSERT(B.Equal(x, y));
+  ASSERT(B.Compare(a, b) = order); ASSERT(B.Compare(b, a) = -order);
+  ASSERT(B.Equal(a, b) = (order = 0));
+  IF B.Sign(b) = 0 THEN ASSERT(B.DivMod(a, b, q, r) = B.DivideByZero)
+  ELSE
+    ASSERT(B.DivMod(a, b, q, r) = B.Ok);
+    ASSERT(B.Format(q) = quotient); ASSERT(B.Format(r) = remainder);
+    ASSERT(B.Divide(a, b, x) = B.Ok); ASSERT(B.Equal(x, q));
+    ASSERT(B.Modulo(a, b, x) = B.Ok); ASSERT(B.Equal(x, r));
+    B.Multiply(q, b, x); B.Add(x, r, x); ASSERT(B.Equal(x, a));
+    B.Abs(b, y); ASSERT((B.Sign(r) >= 0) & (B.Compare(r, y) < 0))
+  END
+END Check;
+"""::raw;
+  Division* = """
+PROCEDURE Check(at, bt, quotient, remainder: STRING);
+VAR a, b, x, q, r: B.Integer;
+BEGIN
+  Read(at, a); Read(bt, b);
+  ASSERT(B.DivMod(a, b, q, r) = B.Ok);
+  ASSERT(B.Format(q) = quotient); ASSERT(B.Format(r) = remainder);
+  B.Multiply(q, b, x); B.Add(x, r, x); ASSERT(B.Equal(x, a))
+END Check;
+"""::raw;
+  Theory* = """
+PROCEDURE Radix(nt: STRING; radix: INTEGER; text: STRING);
+VAR n, x: B.Integer;
+BEGIN
+  Read(nt, n); ASSERT(B.FormatRadix(n, radix) = text);
+  ASSERT(B.ParseRadix(text, radix, x) = B.Ok); ASSERT(B.Equal(x, n))
+END Radix;
+
+(* The bytes are given as two hexadecimal digits each. *)
+PROCEDURE Raw(nt, hex: STRING; bits: INTEGER);
+VAR n, x, digits: B.Integer; data: BYTES; i, value: INTEGER;
+BEGIN
+  Read(nt, n); ASSERT(B.BitLength(n) = bits);
+  ASSERT(B.ToBytes(n, data) = B.Ok); ASSERT(2 * LEN(data) = LEN(hex));
+  FOR i := 0 TO LEN(data) - 1 DO
+    ASSERT(B.ParseRadix(STR(hex[2 * i]) + STR(hex[2 * i + 1]), 16, digits) = B.Ok);
+    ASSERT(B.ToInteger(digits, value) = B.Ok); ASSERT(data[i] = value)
+  END;
+  B.FromBytes(data, x); ASSERT(B.Equal(x, n));
+  B.Negate(n, n); ASSERT(B.BitLength(n) = bits)
+END Raw;
+
+PROCEDURE Power(base: STRING; exponent: INTEGER; result: STRING);
+VAR b, x: B.Integer;
+BEGIN Read(base, b); ASSERT(B.Power(b, exponent, x) = B.Ok); ASSERT(B.Format(x) = result)
+END Power;
+
+PROCEDURE PowerMod(base, exponent, modulus, result: STRING);
+VAR b, e, m, x: B.Integer;
+BEGIN
+  Read(base, b); Read(exponent, e); Read(modulus, m);
+  ASSERT(B.PowerMod(b, e, m, x) = B.Ok); ASSERT(B.Format(x) = result)
+END PowerMod;
+
+PROCEDURE GCD(at, bt, result: STRING);
+VAR a, b, x: B.Integer;
+BEGIN
+  Read(at, a); Read(bt, b);
+  B.GCD(a, b, x); ASSERT(B.Format(x) = result);
+  B.GCD(b, a, x); ASSERT(B.Format(x) = result)
+END GCD;
+
+(* An empty result means there is no inverse. *)
+PROCEDURE Inverse(at, modulus, result: STRING);
+VAR a, m, x: B.Integer;
+BEGIN
+  Read(at, a); Read(modulus, m);
+  IF result = "" THEN ASSERT(B.ModularInverse(a, m, x) = B.NoInverse); ASSERT(B.Sign(x) = 0)
+  ELSE ASSERT(B.ModularInverse(a, m, x) = B.Ok); ASSERT(B.Format(x) = result)
+  END
+END Inverse;
+
+PROCEDURE Sqrt(square, root: STRING);
+VAR a, x: B.Integer;
+BEGIN Read(square, a); ASSERT(B.Sqrt(a, x) = B.Ok); ASSERT(B.Format(x) = root)
+END Sqrt;
+"""::raw;
+END Helpers.
