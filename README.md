@@ -59,8 +59,8 @@ export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
 gritpack install oberon
 oberon new demo
 cd demo
-gritpack add @oberon/bignum '=1.0.0'
-gritpack add @oberon/stdlib '=1.0.0'
+gritpack add @oberon/bignum 1.0.1
+gritpack add @oberon/stdlib 1.0.0
 ```
 
 Then put the program above in `src/main.ob` and run it with `oberon run`.
@@ -180,4 +180,4 @@ where the way of calculating changes, and divisions chosen because they need the
 correction steps of long division. The tests ran on macOS arm64 and
 Linux x86-64 with Oberon 1.2.0.
 
-The package needs `@oberon/stdlib` 1.0.0. It is MIT licensed.
+The package needs `@oberon/stdlib` 1.0.0 or any later 1.x. It is MIT licensed.
